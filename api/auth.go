@@ -28,7 +28,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	case <-time.After(gateWait):
-		s.fail(w, r, http.StatusServiceUnavailable, "busy", "error.busy")
+		s.fail(w, r, http.StatusServiceUnavailable, "BUSY", "error.busy")
 		return
 	}
 
@@ -50,18 +50,18 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	s.waitVerification(started)
 	s.logger.Info("login", "success", valid, "client_ip", httpx.ClientIP(r, s.app.Config.TrustedProxies))
 	if decodeErr != nil {
-		s.fail(w, r, http.StatusBadRequest, "invalid_body", "error.invalid-body")
+		s.fail(w, r, http.StatusBadRequest, "INVALID_BODY", "error.invalid-body")
 		return
 	}
 	if !valid {
-		s.fail(w, r, http.StatusUnauthorized, "unauthorized", "error.invalid-token")
+		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.invalid-token")
 		return
 	}
 
 	token, err := s.app.Sessions.Issue()
 	if err != nil {
 		s.logger.Error("issue session", "error", err)
-		s.fail(w, r, http.StatusInternalServerError, "internal", "error.internal")
+		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -107,7 +107,7 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authenticated(r) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="sync-center"`)
-			s.fail(w, r, http.StatusUnauthorized, "unauthorized", "error.auth-required")
+			s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.auth-required")
 			return
 		}
 		next.ServeHTTP(w, r)

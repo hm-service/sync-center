@@ -142,12 +142,12 @@ func (s *Server) livez(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 	if s.app.Config.ReadyToken != "" && r.URL.Query().Get("token") != s.app.Config.ReadyToken {
-		s.fail(w, r, http.StatusUnauthorized, "unauthorized", "error.readyz-token")
+		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.readyz-token")
 		return
 	}
 	if err := s.app.Snapshots.Probe(); err != nil {
 		s.logger.Error("readyz probe failed", "error", err)
-		s.fail(w, r, http.StatusServiceUnavailable, "unavailable", "error.unavailable")
+		s.fail(w, r, http.StatusServiceUnavailable, "UNAVAILABLE", "error.unavailable")
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -186,7 +186,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request, name string) {
 	index, err := fs.ReadFile(s.static, name)
 	if err != nil {
 		s.logger.Error("read index", "error", err)
-		s.fail(w, r, http.StatusInternalServerError, "internal", "error.internal")
+		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -209,12 +209,12 @@ func language(r *http.Request) string {
 func (s *Server) methodNotAllowed(allow string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", allow)
-		s.fail(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "error.method-not-allowed")
+		s.fail(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "error.method-not-allowed")
 	}
 }
 
 func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
-	s.fail(w, r, http.StatusNotFound, "not_found", "error.not-found")
+	s.fail(w, r, http.StatusNotFound, "NOT_FOUND", "error.not-found")
 }
 
 func (s *Server) protected(handler http.HandlerFunc) http.Handler {
@@ -241,7 +241,7 @@ func (s *Server) gate(sem chan struct{}, next http.Handler) http.Handler {
 		case <-r.Context().Done():
 			return
 		case <-time.After(gateWait):
-			s.fail(w, r, http.StatusServiceUnavailable, "busy", "error.busy")
+			s.fail(w, r, http.StatusServiceUnavailable, "BUSY", "error.busy")
 		}
 	})
 }
@@ -260,18 +260,18 @@ func (s *Server) principal(r *http.Request) (core.Principal, error) {
 }
 
 var (
-	errUnauthorized = errors.New("unauthorized")
-	errForbidden    = errors.New("forbidden")
+	errUnauthorized = errors.New("UNAUTHORIZED")
+	errForbidden    = errors.New("FORBIDDEN")
 )
 
 func (s *Server) require(w http.ResponseWriter, r *http.Request, write bool) (core.Principal, bool) {
 	p, err := s.principal(r)
 	if err != nil {
-		s.fail(w, r, http.StatusUnauthorized, "unauthorized", "error.unauthorized")
+		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.unauthorized")
 		return core.Principal{}, false
 	}
 	if write && !p.CanWrite {
-		s.fail(w, r, http.StatusForbidden, "forbidden", "error.forbidden")
+		s.fail(w, r, http.StatusForbidden, "FORBIDDEN", "error.forbidden")
 		return core.Principal{}, false
 	}
 	return p, true
@@ -355,7 +355,7 @@ func (s *Server) recover(next http.Handler) http.Handler {
 		defer func() {
 			if value := recover(); value != nil {
 				s.logger.Error("panic", "path", r.URL.Path, "value", value)
-				s.fail(w, r, http.StatusInternalServerError, "internal", "error.internal")
+				s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 			}
 		}()
 		next.ServeHTTP(w, r)

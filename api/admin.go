@@ -24,7 +24,7 @@ func (s *Server) adminNamespaces(w http.ResponseWriter, r *http.Request) {
 		info, damaged, err := s.app.Snapshots.Info(name)
 		if err != nil {
 			s.logger.Error("read namespace", "namespace", name, "error", err)
-			s.fail(w, r, http.StatusInternalServerError, "internal", "error.internal")
+			s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 			return
 		}
 		s.warnDamaged(name, damaged)
@@ -40,14 +40,14 @@ func (s *Server) adminNamespaces(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminSnapshots(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !s.app.HasNamespace(name) {
-		s.fail(w, r, http.StatusNotFound, "namespace_not_found", "error.namespace-not-found")
+		s.fail(w, r, http.StatusNotFound, "NAMESPACE_NOT_FOUND", "error.namespace-not-found")
 		return
 	}
 	limit := adminPageSize
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 || parsed > 100 {
-			s.fail(w, r, http.StatusUnprocessableEntity, "invalid_limit", "error.invalid-limit")
+			s.fail(w, r, http.StatusUnprocessableEntity, "INVALID_LIMIT", "error.invalid-limit")
 			return
 		}
 		limit = parsed
@@ -55,7 +55,7 @@ func (s *Server) adminSnapshots(w http.ResponseWriter, r *http.Request) {
 	metas, damaged, err := s.app.Snapshots.List(name, limit)
 	if err != nil {
 		s.logger.Error("list snapshots", "namespace", name, "error", err)
-		s.fail(w, r, http.StatusInternalServerError, "internal", "error.internal")
+		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 		return
 	}
 	s.warnDamaged(name, damaged)
@@ -65,27 +65,27 @@ func (s *Server) adminSnapshots(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminSnapshot(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !s.app.HasNamespace(name) {
-		s.fail(w, r, http.StatusNotFound, "namespace_not_found", "error.namespace-not-found")
+		s.fail(w, r, http.StatusNotFound, "NAMESPACE_NOT_FOUND", "error.namespace-not-found")
 		return
 	}
 	seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
 	if err != nil || seq < 1 {
-		s.fail(w, r, http.StatusNotFound, "snapshot_not_found", "error.snapshot-not-found")
+		s.fail(w, r, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", "error.snapshot-not-found")
 		return
 	}
-	s.serveSnapshot(w, r, name, seq, "snapshot_not_found", "error.snapshot-not-found")
+	s.serveSnapshot(w, r, name, seq, "SNAPSHOT_NOT_FOUND", "error.snapshot-not-found")
 }
 
 func (s *Server) adminBlob(w http.ResponseWriter, r *http.Request) {
 	// digest 参与拼接存储路径，先校验再落盘，避免 ../ 之类的路径穿越
 	digest := r.PathValue("digest")
 	if !core.IsHash(digest) {
-		s.fail(w, r, http.StatusNotFound, "blob_not_found", "error.blob-not-found")
+		s.fail(w, r, http.StatusNotFound, "BLOB_NOT_FOUND", "error.blob-not-found")
 		return
 	}
 	path := s.app.Blobs.Path(digest)
 	if _, err := os.Stat(path); err != nil {
-		s.fail(w, r, http.StatusNotFound, "blob_not_found", "error.blob-not-found")
+		s.fail(w, r, http.StatusNotFound, "BLOB_NOT_FOUND", "error.blob-not-found")
 		return
 	}
 	mediaType := "application/octet-stream"
@@ -102,7 +102,7 @@ func (s *Server) adminBlob(w http.ResponseWriter, r *http.Request) {
 // 回收跨 namespace，无法用 namespace token 授权，只认 GC_TOKEN。
 func (s *Server) collectGarbage(w http.ResponseWriter, r *http.Request) {
 	if !s.gcAuthorized(r) {
-		s.fail(w, r, http.StatusUnauthorized, "unauthorized", "error.unauthorized")
+		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.unauthorized")
 		return
 	}
 	started := time.Now()
@@ -111,15 +111,15 @@ func (s *Server) collectGarbage(w http.ResponseWriter, r *http.Request) {
 		// 损坏快照里的引用看不见，回收只能拒绝执行；把文件名交给运维，别让人去翻日志
 		var damaged *core.DamagedError
 		if errors.As(err, &damaged) {
-			s.fail(w, r, http.StatusConflict, "damaged_snapshot", "error.damaged-snapshot", damaged.Namespace+"/"+damaged.File)
+			s.fail(w, r, http.StatusConflict, "DAMAGED_SNAPSHOT", "error.damaged-snapshot", damaged.Namespace+"/"+damaged.File)
 			return
 		}
 		s.logger.Error("collect garbage", "error", err)
-		s.fail(w, r, http.StatusInternalServerError, "internal", "error.internal")
+		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 		return
 	}
 	if !ran {
-		s.fail(w, r, http.StatusLocked, "gc_running", "error.gc-running")
+		s.fail(w, r, http.StatusLocked, "GC_RUNNING", "error.gc-running")
 		return
 	}
 	s.logger.Info("garbage collected", "removed", removed)
