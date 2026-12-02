@@ -35,7 +35,7 @@ AUTH_TOKEN=<面板口令> SESSION_SIGNING_KEY=<32 位以上随机串>
 
 面板是 Vue 3 + Vite + TypeScript，源码在 `frontend/`，产物落到 `frontend/dist` 并被 `go:embed` 编进二进制。
 
-`/auth` 与 `/admin` 返回同一份入口，登录后原地切换到面板视图，不刷新页面。语言切换在右上角，词典在 `src/i18n.ts`，用 `satisfies Record<string, Entry>` 约束，漏键或漏某一种语言都会让 `pnpm typecheck` 失败。
+`/auth` 与 `/admin` 返回同一份入口，登录后原地切换到面板视图，不刷新页面。语言切换在右上角，界面词典是 `src/i18n/zh-cn.lang` 与 `src/i18n/en-us.lang`（JSON）；服务端的 `error.*` 文案放在 `i18n/` 下的同名两份文件里，随二进制一起嵌入。
 
 ## 配置
 

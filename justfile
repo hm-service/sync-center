@@ -36,7 +36,7 @@ build: frontend
     done
     ls -l {{ DIST }}
 
-# 提交前跑一遍：Go 的 vet + test，加前端的类型检查
+# 提交前跑一遍：Go 的 vet + test，加前端的类型检查（缺前端依赖会按锁文件装一次）
 check: vet test
     cd frontend && pnpm install --frozen-lockfile
     cd frontend && pnpm typecheck
