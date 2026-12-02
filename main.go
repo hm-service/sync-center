@@ -45,6 +45,7 @@ func main() {
 		logger.Error("load config", "error", err)
 		os.Exit(1)
 	}
+	time.Local = config.Location
 	os.Unsetenv("READYZ_TOKEN")
 	os.Unsetenv("AUTH_TOKEN")
 	os.Unsetenv("SESSION_SIGNING_KEY")

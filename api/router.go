@@ -18,10 +18,10 @@ import (
 const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
 // gateWait 限制请求在并发闸门前排队的时间，避免半开连接无限占位。
-// authSlots 是登录的独立预算：Argon2 每次约占 19 MiB，且恒定耗时 1 秒。
+// argonSlots 限制同时进行的密钥派生：每次约占 19 MiB，32 路并发会吃掉 600 MiB。
 const (
-	gateWait  = 10 * time.Second
-	authSlots = 2
+	gateWait   = 10 * time.Second
+	argonSlots = 4
 )
 
 type Server struct {
@@ -31,6 +31,7 @@ type Server struct {
 	logger     *slog.Logger
 	apiGate    chan struct{}
 	authGate   chan struct{}
+	argonGate  chan struct{}
 	staticGate chan struct{}
 }
 
@@ -41,7 +42,8 @@ func New(application *app.App, static fs.FS, logger *slog.Logger) *Server {
 		static:     static,
 		logger:     logger,
 		apiGate:    make(chan struct{}, application.Config.MaxAPI),
-		authGate:   make(chan struct{}, authSlots),
+		authGate:   make(chan struct{}, application.Config.MaxAuth),
+		argonGate:  make(chan struct{}, argonSlots),
 		staticGate: make(chan struct{}, application.Config.MaxStatic),
 	}
 	server.routes()

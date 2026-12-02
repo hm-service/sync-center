@@ -37,12 +37,18 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	var request authRequest
 	decodeErr := json.NewDecoder(r.Body).Decode(&request)
-	valid := decodeErr == nil && request.Token != "" && core.VerifySecret(s.app.Config.AuthHash, request.Token)
+	valid := decodeErr == nil && request.Token != ""
+	if valid {
+		s.argonGate <- struct{}{}
+		valid = core.VerifySecret(s.app.Config.AuthHash, request.Token)
+		<-s.argonGate
+	}
 	<-s.authGate
 	_ = controller.SetReadDeadline(time.Time{})
 
 	// 恒定耗时的等待放在槽位之外，登录失败不会拖住其他登录
 	s.waitVerification(started)
+	s.logger.Info("login", "success", valid, "client_ip", httpx.ClientIP(r, s.app.Config.TrustedProxies))
 	if decodeErr != nil {
 		s.fail(w, r, http.StatusBadRequest, "invalid_body", "error.invalid-body")
 		return

@@ -198,7 +198,7 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 |方法|路径|说明|
 |---|---|---|
 |GET|`/livez`|进程存活即 200，不记录访问日志|
-|GET|`/readyz`|数据目录可读写返回 200，否则 503；`READYZ_TOKEN` 非空时要求 `?token=`|
+|GET|`/readyz`|数据目录权限正确且可读写返回 200，否则 503；要求 `?token=` 等于 `READYZ_TOKEN`|
 |POST|`/api/auth`|body `{token}`；成功 200 并下发 30 天会话 cookie，失败 401；登录并发独立配额 2，排队超过 10 秒返回 503|
 |GET|`/auth`|单页应用的登录视图，不需要会话|
 |GET|`/admin`|只读浏览页面，需要会话，未登录跳转 `/auth`|
@@ -233,7 +233,7 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 面板与会话：
 
 - `AUTH_TOKEN` 是面板访问口令，启动时用 Argon2id（m=19456, t=2, p=1）折叠成 PHC 字符串，运行期只保留哈希。
-- 登录并发配额为 2，与 `/v1` 的配额互相独立；Argon2 每次约占 19 MiB 内存，恒定耗时 1 秒的等待在释放配额之后进行，登录失败不会拖住其他请求。
+- 登录并发上限由 `MAX_AUTH_CONCURRENCY` 控制（默认 32），与 `/v1` 的配额互相独立；Argon2 计算另有 4 路并发上限，每次约占 19 MiB 内存。恒定耗时 1 秒的等待在释放配额之后进行，登录失败不会拖住其他请求。
 - 登录成功签发无状态会话：`<base64url(exp|nonce)>.<base64url(HMAC-SHA256(key, "v1|" + payload))>`，`key` 为 `SESSION_SIGNING_KEY`，有效期 30 天。
 - 会话以 `session` cookie（HttpOnly、SameSite=Lax）下发，同时接受 `Authorization: Bearer <会话>`，便于脚本调用。
 - 校验先验签名再验过期；登录成功与失败都至少耗时 1 秒，避免用响应时间区分口令。
@@ -251,14 +251,16 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 
 |变量|默认值|说明|
 |---|---|---|
-|HOST|127.0.0.1|监听地址|
+|TZ|Asia/Shanghai|时区，必须是合法时区名，否则拒绝启动|
+|HOST|0.0.0.0|监听地址|
 |PORT|8080|监听端口|
 |DATA_DIR|/data|数据目录|
 |CONFIG_FILE|${DATA_DIR}/config.yaml|配置文件路径|
-|READYZ_TOKEN|空|非空时 `/readyz` 要求 `?token=` 等于该值|
-|AUTH_TOKEN|无默认值|面板访问口令，16-128 位字母、数字、下划线；不配置拒绝启动|
-|SESSION_SIGNING_KEY|无默认值|会话签名密钥，32-128 位字母、数字、下划线；不配置拒绝启动|
+|READYZ_TOKEN|无默认值|`/readyz` 要求的 `?token=`，16-64 位字母、数字、下划线；不配置拒绝启动|
+|AUTH_TOKEN|无默认值|面板访问口令，16-64 位字母、数字、下划线；不配置拒绝启动|
+|SESSION_SIGNING_KEY|空|会话签名密钥，32-64 位字母、数字、下划线；留空时每次启动随机生成，重启会让已有会话失效|
 |TRUSTED_PROXIES|127.0.0.1/32,::1/128|逗号分隔的 CIDR；只有直连对端落在其中才采信 `X-Forwarded-For` 与 `X-Real-IP`|
+|MAX_AUTH_CONCURRENCY|32|`/api/auth` 的并发上限|
 |MAX_API_CONCURRENCY|128|`/v1` 与 `/admin/api` 的并发上限|
 |MAX_STATIC_CONCURRENCY|64|页面与静态资源的并发上限|
 |LEASE_TTL|60|租约有效期，单位秒，1-86400|
@@ -327,7 +329,7 @@ pull：
 
 - 单个静态二进制（`CGO_ENABLED=0`），运行时只依赖数据目录。
 - 监听地址与数据目录通过环境变量提供，namespace 与 token 通过配置文件提供。
-- 数据目录包含 `blobs/`、`namespaces/`、`tmp/` 与 `.lock`，必须位于本地文件系统，不能放在 NFS 或网络卷上。启动时会把数据目录权限收紧为 0700。
+- 数据目录包含 `blobs/`、`namespaces/`、`tmp/` 与 `.lock`，必须位于本地文件系统，不能放在 NFS 或网络卷上。启动时会把数据目录权限收紧为 0700，`/readyz` 再核对数据目录为 0700、新建文件为 0600。
 - 监听地址取自 `HOST` 与 `PORT`，对外通过反向代理或 WireGuard 地址暴露。
 - 备份方式为停止写入后复制整个数据目录。
 

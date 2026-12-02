@@ -1,6 +1,7 @@
 package core
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"net/netip"
@@ -21,6 +22,7 @@ var (
 )
 
 const (
+	defaultMaxAuth   = 32
 	defaultMaxAPI    = 128
 	defaultMaxStatic = 64
 )
@@ -34,10 +36,12 @@ type Config struct {
 	Host           string
 	Port           int
 	DataDir        string
+	Location       *time.Location
 	ReadyToken     string
 	GCTokenHash    [sha256.Size]byte
 	AuthHash       string
 	SessionKey     []byte
+	MaxAuth        int
 	MaxAPI         int
 	MaxStatic      int
 	LeaseTTL       time.Duration
@@ -49,15 +53,22 @@ type Config struct {
 // LoadConfig 读取环境变量与 namespace 配置文件；任何不合法都直接返回错误。
 func LoadConfig() (Config, error) {
 	cfg := Config{
-		Host:       envOr("HOST", "127.0.0.1"),
-		DataDir:    envOr("DATA_DIR", "/data"),
-		ReadyToken: os.Getenv("READYZ_TOKEN"),
+		Host:    envOr("HOST", "0.0.0.0"),
+		DataDir: envOr("DATA_DIR", "/data"),
 	}
+	location, err := time.LoadLocation(envOr("TZ", "Asia/Shanghai"))
+	if err != nil {
+		return Config{}, fmt.Errorf("TZ must be a valid timezone, got %q", os.Getenv("TZ"))
+	}
+	cfg.Location = location
 	port, err := intEnv("PORT", 8080, 1, 65535)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.Port = port
+	if cfg.MaxAuth, err = intEnv("MAX_AUTH_CONCURRENCY", defaultMaxAuth, 1, 1<<20); err != nil {
+		return Config{}, err
+	}
 	if cfg.MaxAPI, err = intEnv("MAX_API_CONCURRENCY", defaultMaxAPI, 1, 1<<20); err != nil {
 		return Config{}, err
 	}
@@ -78,18 +89,24 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
-	authToken, err := secretEnv("AUTH_TOKEN", 16, 128)
+	readyToken, err := secretEnv("READYZ_TOKEN", 16, 64)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ReadyToken = readyToken
+
+	authToken, err := secretEnv("AUTH_TOKEN", 16, 64)
 	if err != nil {
 		return Config{}, err
 	}
 	if cfg.AuthHash, err = HashSecret(authToken); err != nil {
 		return Config{}, err
 	}
-	signingKey, err := secretEnv("SESSION_SIGNING_KEY", 32, 128)
+	signingKey, err := sessionKey()
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.SessionKey = []byte(signingKey)
+	cfg.SessionKey = signingKey
 
 	// GC_TOKEN 可选：留空表示不开放按需回收，只保留 GC_INTERVAL 的定时回收
 	gcToken, err := optionalSecretEnv("GC_TOKEN", 16, 128)
@@ -107,6 +124,22 @@ func LoadConfig() (Config, error) {
 	}
 	cfg.Namespaces = namespaces
 	return cfg, nil
+}
+
+// sessionKey 未配置时随机生成：重启会让旧会话失效，但不会因此拒绝启动。
+func sessionKey() ([]byte, error) {
+	value, err := optionalSecretEnv("SESSION_SIGNING_KEY", 32, 64)
+	if err != nil {
+		return nil, err
+	}
+	if value != "" {
+		return []byte(value), nil
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate session signing key: %w", err)
+	}
+	return key, nil
 }
 
 // GCEnabled 报告 GC_TOKEN 是否配置；未配置时 /admin/api/gc 不注册。

@@ -53,10 +53,11 @@ type NamespaceInfo struct {
 // SnapshotStore 每个快照一个 JSONL 文件：首行元数据，其余每行一个文件条目。
 // 提交是唯一的写入路径，读取全部流式进行。
 type SnapshotStore struct {
-	root string
-	tmp  string
-	lock string
-	mu   sync.Mutex
+	dataDir string
+	root    string
+	tmp     string
+	lock    string
+	mu      sync.Mutex
 }
 
 func NewSnapshotStore(dataDir string) (*SnapshotStore, error) {
@@ -68,9 +69,10 @@ func NewSnapshotStore(dataDir string) (*SnapshotStore, error) {
 		}
 	}
 	return &SnapshotStore{
-		root: root,
-		tmp:  tmp,
-		lock: filepath.Join(dataDir, ".lock"),
+		dataDir: dataDir,
+		root:    root,
+		tmp:     tmp,
+		lock:    filepath.Join(dataDir, ".lock"),
 	}, nil
 }
 
@@ -427,13 +429,29 @@ func (s *SnapshotStore) readManifest(name string, seq int64) (Manifest, error) {
 	return manifest, snapshot.scanner.Err()
 }
 
-// Probe 在 namespaces 目录下创建并删除临时文件，供 /readyz 使用。
+// Probe 在 namespaces 目录下创建并删除临时文件，并核对数据目录与文件的权限，供 /readyz 使用。
 func (s *SnapshotStore) Probe() error {
+	for _, dir := range []string{s.dataDir, s.root} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			return fmt.Errorf("%s permissions are %04o, want 0700", dir, perm)
+		}
+	}
 	file, err := os.CreateTemp(s.root, ".probe-*")
 	if err != nil {
 		return err
 	}
 	name := file.Name()
+	if info, err := file.Stat(); err != nil {
+		file.Close()
+		return err
+	} else if perm := info.Mode().Perm(); perm != 0o600 {
+		file.Close()
+		return fmt.Errorf("probe file permissions are %04o, want 0600", perm)
+	}
 	if _, err := file.WriteString("probe"); err != nil {
 		file.Close()
 		return err

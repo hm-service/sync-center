@@ -4,7 +4,7 @@
 FROM --platform=$BUILDPLATFORM node:26.13.1-alpine AS frontend
 
 # 版本在模板生成时注入
-RUN npm install -g pnpm@11.28.5
+RUN npm install -g pnpm@12.21.0
 
 WORKDIR /build/frontend
 

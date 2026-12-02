@@ -34,6 +34,7 @@ func testServer(t *testing.T) (*httptest.Server, string) {
 		GCTokenHash: core.Digest(testGCToken),
 		AuthHash:    hash,
 		SessionKey:  []byte("session_signing_key_for_tests_0123456789"),
+		MaxAuth:     8,
 		MaxAPI:      8,
 		MaxStatic:   4,
 		LeaseTTL:    time.Minute,

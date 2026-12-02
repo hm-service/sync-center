@@ -108,6 +108,7 @@ func TestLoadConfigGCToken(t *testing.T) {
 	}
 	t.Setenv("CONFIG_FILE", path)
 	t.Setenv("DATA_DIR", dir)
+	t.Setenv("READYZ_TOKEN", "readyz_token_for_tests")
 	t.Setenv("AUTH_TOKEN", "sync_center_panel")
 	t.Setenv("SESSION_SIGNING_KEY", "session_signing_key_7f3a9c2e5b8d1f4a6c0e9b3d7a2f5c8e")
 

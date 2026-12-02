@@ -23,13 +23,15 @@ cp config.example.yaml .data/config.yaml   # 修改里面的 token
 DATA_DIR=$PWD/.data PORT=18080 ./.dist/app-linux-amd64
 ```
 
-启动前必须设置两个变量，否则拒绝启动：
+启动前必须设置面板口令与就绪探针令牌，否则拒绝启动：
 
 ```bash
-AUTH_TOKEN=<面板口令> SESSION_SIGNING_KEY=<32 位以上随机串>
+AUTH_TOKEN=<面板口令> READYZ_TOKEN=<就绪探针令牌>
 ```
 
-访问 `/admin` 会跳转到 `/auth`，输入口令后建立 30 天会话。页面与错误消息支持中英文，由 `Accept-Language` 和浏览器的 `localStorage.lang` 决定。`/livez`、`/readyz` 供编排系统探测，`/readyz` 在 `READYZ_TOKEN` 非空时要求 `?token=`。
+`SESSION_SIGNING_KEY` 可选：留空时每次启动随机生成，重启会让已有会话失效。
+
+访问 `/admin` 会跳转到 `/auth`，输入口令后建立 30 天会话。页面与错误消息支持中英文，由 `Accept-Language` 和浏览器的 `localStorage.lang` 决定。`/livez`、`/readyz` 供编排系统探测，`/readyz` 要求 `?token=` 等于 `READYZ_TOKEN`。
 
 ## 前端
 
