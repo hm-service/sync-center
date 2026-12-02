@@ -105,7 +105,7 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 
 ## 6. HTTP API
 
-`/v1` 下的接口要求 `Authorization: Bearer <token>`。`GET` 与 `HEAD` 接口对 `r` 和 `rw` 都可用，其余接口要求 `rw`。错误响应为 `{"error":"<code>","message":"<text>"}`。
+`/v1` 下的接口要求 `Authorization: Bearer <token>`。`GET` 与 `HEAD` 接口对 `r` 和 `rw` 都可用，其余接口要求 `rw`。错误响应为 `{"code":"<code>","detail":"<text>"}`。
 
 监听端口上的 `/livez`、`/readyz` 不要求 namespace token，供编排系统探测；`/admin` 与 `/admin/api/*` 使用面板会话，与 namespace token 无关，见第 9 节。唯一例外是 `/admin/api/gc`：回收是全局操作，只认 `GC_TOKEN`。
 
@@ -199,7 +199,7 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 |---|---|---|
 |GET|`/livez`|进程存活即 200，不记录访问日志|
 |GET|`/readyz`|数据目录权限正确且可读写返回 200，否则 503；要求 `?token=` 等于 `READYZ_TOKEN`|
-|POST|`/api/auth`|body `{token}`；成功 200 并下发 30 天会话 cookie，失败 401；登录并发独立配额 2，排队超过 10 秒返回 503|
+|POST|`/api/auth`|body `{token}`；成功 200 并下发 30 天会话 cookie，失败 401；并发上限取 `MAX_AUTH_CONCURRENCY`，排队超过 10 秒返回 503|
 |GET|`/auth`|单页应用的登录视图，不需要会话|
 |GET|`/admin`|只读浏览页面，需要会话，未登录跳转 `/auth`|
 |GET|`/admin/api/*`|页面使用的只读接口，需要会话|
@@ -256,6 +256,8 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 |PORT|8080|监听端口|
 |DATA_DIR|/data|数据目录|
 |CONFIG_FILE|${DATA_DIR}/config.yaml|配置文件路径|
+|ADMIN_HOST|空|面板监听地址；与 `ADMIN_PORT` 同时配置才启用独立监听，必须是 IP|
+|ADMIN_PORT|0|面板监听端口；与 `ADMIN_HOST` 成对出现，且不能与 `HOST:PORT` 相同|
 |READYZ_TOKEN|无默认值|`/readyz` 要求的 `?token=`，16-64 位字母、数字、下划线；不配置拒绝启动|
 |AUTH_TOKEN|无默认值|面板访问口令，16-64 位字母、数字、下划线；不配置拒绝启动|
 |SESSION_SIGNING_KEY|空|会话签名密钥，32-64 位字母、数字、下划线；留空时每次启动随机生成，重启会让已有会话失效|
@@ -266,6 +268,8 @@ blob 不压缩。传输压缩由 HTTP 层处理。
 |LEASE_TTL|60|租约有效期，单位秒，1-86400|
 |GC_INTERVAL|86400|自动回收间隔，单位秒，0-604800；0 表示不自动回收，只响应 `POST /admin/api/gc`，该接口在 `GC_TOKEN` 为空时不注册|
 |GC_TOKEN|空|非空时开放 `POST /admin/api/gc`，16-128 位字母、数字、下划线|
+
+面板默认与 `/v1` 共用监听。同时配置 `ADMIN_HOST` 与 `ADMIN_PORT` 时，页面、`/api/auth` 与 `/admin/api` 改到这组地址单独监听，主监听只保留 `/livez`、`/readyz` 与 `/v1`；两者必须成对配置，只配一个或两者与 `HOST:PORT` 相同都会拒绝启动。
 
 配置文件为 YAML：
 

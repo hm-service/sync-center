@@ -49,3 +49,36 @@ async function submit() {
     </form>
   </div>
 </template>
+<style scoped>
+.login-page { display: grid; place-items: center; height: 100vh; }
+.login-card {
+  width: 320px;
+  padding: 24px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 18px 40px -28px rgba(15, 23, 42, .5);
+}
+.login-card h1 { margin: 0 0 4px; font-size: 18px; }
+.login-card .meta { margin-bottom: 14px; color: #64748b; font-size: 12px; }
+.login-card input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  font: inherit;
+}
+.login-card button.submit {
+  width: 100%;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #bfdbfe;
+  border-radius: 7px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font: inherit;
+  cursor: pointer;
+}
+.login-card button.submit:hover { background: #dbeafe; }
+.login-card .error { margin: 10px 0 0; min-height: 16px; color: #b91c1c; font-size: 12px; }
+</style>

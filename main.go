@@ -69,19 +69,21 @@ func main() {
 	}
 
 	addr := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           api.New(application, frontendFS(), logger).Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+	handler := api.New(application, frontendFS(), logger)
+	servers := []*http.Server{newServer(addr, handler.Handler())}
+	adminAddr := ""
+	if config.AdminEnabled() {
+		adminAddr = net.JoinHostPort(config.AdminHost, strconv.Itoa(config.AdminPort))
+		servers = append(servers, newServer(adminAddr, handler.AdminHandler()))
 	}
 
-	failures := make(chan error, 1)
-	go func() {
-		failures <- server.ListenAndServe()
-	}()
+	failures := make(chan error, len(servers))
+	for _, httpServer := range servers {
+		go func() { failures <- httpServer.ListenAndServe() }()
+	}
 	logger.Info("server started",
 		"addr", addr,
+		"admin_addr", adminAddr,
 		"data_dir", config.DataDir,
 		"start_at", time.Now().Format(time.RFC3339),
 	)
@@ -100,13 +102,24 @@ func main() {
 		logger.Info("shutdown signal received", "signal", received.String())
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := server.Shutdown(ctx); err != nil {
-			logger.Error("shutdown", "error", err)
-			os.Exit(254)
+		for _, httpServer := range servers {
+			if err := httpServer.Shutdown(ctx); err != nil {
+				logger.Error("shutdown", "error", err)
+				os.Exit(254)
+			}
 		}
 	}
 
 	logger.Info("server shutdown", "stop_at", time.Now().Format(time.RFC3339))
+}
+
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // runGarbageCollector 启动时先清理一次，之后按间隔重复。

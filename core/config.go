@@ -35,6 +35,8 @@ type Namespace struct {
 type Config struct {
 	Host           string
 	Port           int
+	AdminHost      string
+	AdminPort      int
 	DataDir        string
 	Location       *time.Location
 	ReadyToken     string
@@ -56,6 +58,15 @@ func LoadConfig() (Config, error) {
 		Host:    envOr("HOST", "0.0.0.0"),
 		DataDir: envOr("DATA_DIR", "/data"),
 	}
+	if _, err := netip.ParseAddr(cfg.Host); err != nil {
+		return Config{}, fmt.Errorf("HOST must be an IP address, got %q", cfg.Host)
+	}
+	adminHost, adminPort, err := adminEnv()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AdminHost = adminHost
+	cfg.AdminPort = adminPort
 	location, err := time.LoadLocation(envOr("TZ", "Asia/Shanghai"))
 	if err != nil {
 		return Config{}, fmt.Errorf("TZ must be a valid timezone, got %q", os.Getenv("TZ"))
@@ -66,6 +77,9 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Port = port
+	if cfg.AdminEnabled() && adminHost == cfg.Host && adminPort == cfg.Port {
+		return Config{}, fmt.Errorf("ADMIN_HOST:ADMIN_PORT must differ from HOST:PORT")
+	}
 	if cfg.MaxAuth, err = intEnv("MAX_AUTH_CONCURRENCY", defaultMaxAuth, 1, 1<<20); err != nil {
 		return Config{}, err
 	}
@@ -124,6 +138,31 @@ func LoadConfig() (Config, error) {
 	}
 	cfg.Namespaces = namespaces
 	return cfg, nil
+}
+
+// adminEnv 只在管理面板单独监听时启用：两个变量必须同时出现，否则拒绝启动。
+func adminEnv() (string, int, error) {
+	host := os.Getenv("ADMIN_HOST")
+	portText := os.Getenv("ADMIN_PORT")
+	if host == "" && portText == "" {
+		return "", 0, nil
+	}
+	if host == "" || portText == "" {
+		return "", 0, fmt.Errorf("ADMIN_HOST and ADMIN_PORT must be set together")
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		return "", 0, fmt.Errorf("ADMIN_HOST must be an IP address, got %q", host)
+	}
+	port, err := intEnv("ADMIN_PORT", 0, 1, 65535)
+	if err != nil {
+		return "", 0, err
+	}
+	return host, port, nil
+}
+
+// AdminEnabled 报告管理面板是否监听在独立地址上。
+func (c Config) AdminEnabled() bool {
+	return c.AdminPort != 0
 }
 
 // sessionKey 未配置时随机生成：重启会让旧会话失效，但不会因此拒绝启动。

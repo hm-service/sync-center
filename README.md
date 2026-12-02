@@ -45,6 +45,8 @@ AUTH_TOKEN=<面板口令> READYZ_TOKEN=<就绪探针令牌>
 
 token 主体为 16-128 位字母、数字或下划线，namespace 名称为 1-63 位字母、数字或横线；不满足时启动直接失败，不会带着宽松的配置跑起来。
 
+面板默认与 `/v1` 共用监听；同时设置 `ADMIN_HOST` 与 `ADMIN_PORT` 时，页面、`/api/auth` 与 `/admin/api` 改到该地址单独监听，主监听只剩 `/livez`、`/readyz` 与 `/v1`。
+
 ## 测试
 
 服务启动后执行：
@@ -63,7 +65,7 @@ python3 ../sync-center/tests/smoke.py   # 默认连 127.0.0.1:18080
 
 服务按 `GC_INTERVAL`（默认 86400 秒）自动回收，启动后先跑一次；设成 0 就只保留手动触发（手动触发要求设置 `GC_TOKEN`，两者都没配时只剩停服时的 `gc` 子命令）。清理期间请求会短暂排队，通常只有毫秒级。删除不再被任何存活快照引用、且超过一小时没有变动的 blob，以及残留的临时文件。
 
-回收跨 namespace，无法用 namespace token 授权，因此手动触发只认 `GC_TOKEN`。设了它才会开放接口，留空时该路径不存在：
+回收跨 namespace，无法用 namespace token 授权，因此手动触发只认 `GC_TOKEN`。设了它才会开放接口，留空时该路径不存在（面板独立监听时地址改成 `ADMIN_HOST:ADMIN_PORT`）：
 
 ```bash
 curl -X POST http://127.0.0.1:8080/admin/api/gc \

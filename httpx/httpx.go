@@ -11,7 +11,7 @@ func JSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-// Fail 输出协议统一的错误体：{"error": "...", "message": "..."}。
-func Fail(w http.ResponseWriter, status int, code, message string) {
-	JSON(w, status, map[string]string{"error": code, "message": message})
+// Fail 输出协议统一的错误体：{"code": "...", "detail": "..."}。
+func Fail(w http.ResponseWriter, status int, code, detail string) {
+	JSON(w, status, map[string]string{"code": code, "detail": detail})
 }

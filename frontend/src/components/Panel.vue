@@ -187,3 +187,61 @@ onMounted(boot);
     </div>
   </div>
 </template>
+<style scoped>
+.app { height: 100vh; display: flex; flex-direction: column; }
+
+.grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 200px 240px minmax(320px, 1fr) minmax(360px, 1.4fr);
+  gap: 1px;
+  background: #e2e8f0;
+  min-height: 0;
+}
+
+.col { background: #fff; padding: 12px; overflow: auto; min-height: 0; }
+.col h2 {
+  margin: 0 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.item {
+  display: block;
+  width: 100%;
+  margin: 0 0 4px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.item:hover { background: #f1f5f9; }
+.item.active { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+.item small { display: block; color: #94a3b8; font-size: 11px; }
+
+.snapshot { color: #64748b; }
+.snapshot.latest { color: #0f172a; }
+.snapshot.latest small { color: #1d4ed8; }
+.snapshot.stale { opacity: .72; }
+
+pre {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font: 12px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.empty { color: #94a3b8; font-size: 12px; }
+.meta { color: #64748b; font-size: 12px; margin: 0 0 8px; }
+</style>

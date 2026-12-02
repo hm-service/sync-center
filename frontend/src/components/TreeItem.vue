@@ -40,3 +40,42 @@ const fileStyle = computed(() => ({ paddingLeft: `${22 + props.depth * 14}px` })
     </div>
   </template>
 </template>
+<style scoped>
+.dir {
+  padding: 4px 6px;
+  font-size: 12px;
+  color: #334155;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 5px;
+}
+.dir:hover { background: #f8fafc; }
+.dir::before {
+  content: "";
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-right: 6px;
+  border-left: 5px solid #94a3b8;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  vertical-align: middle;
+  transition: transform .1s;
+}
+.dir.open::before { transform: rotate(90deg); }
+
+.file-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.file-row:hover { background: #f8fafc; }
+.file-row.active { background: #eff6ff; }
+.file-row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-row .meta { flex: none; color: #94a3b8; font-size: 11px; white-space: nowrap; }
+</style>

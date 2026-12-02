@@ -18,3 +18,17 @@ const { current, setLanguage } = useLanguage();
     </button>
   </div>
 </template>
+<style scoped>
+.langs { display: flex; gap: 4px; }
+.langs button {
+  padding: 3px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #fff;
+  color: #64748b;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.langs button.on { border-color: #bfdbfe; background: #eff6ff; color: #1d4ed8; }
+</style>

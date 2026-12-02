@@ -27,6 +27,7 @@ const (
 type Server struct {
 	app        *app.App
 	mux        *http.ServeMux
+	adminMux   *http.ServeMux
 	static     fs.FS
 	logger     *slog.Logger
 	apiGate    chan struct{}
@@ -38,13 +39,18 @@ type Server struct {
 func New(application *app.App, static fs.FS, logger *slog.Logger) *Server {
 	server := &Server{
 		app:        application,
-		mux:        http.NewServeMux(),
 		static:     static,
 		logger:     logger,
 		apiGate:    make(chan struct{}, application.Config.MaxAPI),
 		authGate:   make(chan struct{}, application.Config.MaxAuth),
 		argonGate:  make(chan struct{}, argonSlots),
 		staticGate: make(chan struct{}, application.Config.MaxStatic),
+	}
+	server.mux = http.NewServeMux()
+	// 面板没配独立地址时与业务接口共用一个 mux，行为与单监听一致。
+	server.adminMux = server.mux
+	if application.Config.AdminEnabled() {
+		server.adminMux = http.NewServeMux()
 	}
 	server.routes()
 	return server
@@ -54,61 +60,80 @@ func (s *Server) Handler() http.Handler {
 	return s.recover(s.log(s.secure(s.mux)))
 }
 
+// AdminHandler 只在管理面板监听独立地址时使用：面板页面、登录与 /admin/api 都在这里。
+func (s *Server) AdminHandler() http.Handler {
+	return s.recover(s.log(s.secure(s.adminMux)))
+}
+
 func (s *Server) routes() {
-	s.mux.HandleFunc("GET /livez", s.livez)
-	s.mux.HandleFunc("/livez", s.methodNotAllowed("GET, HEAD"))
+	s.apiRoutes(s.mux)
+	if s.adminMux == s.mux {
+		s.panelRoutes(s.mux)
+		return
+	}
+	s.mux.HandleFunc("/", s.notFound)
+	s.panelRoutes(s.adminMux)
+}
 
-	s.mux.HandleFunc("GET /readyz", s.readyz)
-	s.mux.HandleFunc("/readyz", s.methodNotAllowed("GET, HEAD"))
+// apiRoutes 是对外提供数据同步的一端：探针与 /v1。
+func (s *Server) apiRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /livez", s.livez)
+	mux.HandleFunc("/livez", s.methodNotAllowed("GET, HEAD"))
 
+	mux.HandleFunc("GET /readyz", s.readyz)
+	mux.HandleFunc("/readyz", s.methodNotAllowed("GET, HEAD"))
+
+	mux.Handle("POST /v1/lease", s.guarded(s.apiGate, http.HandlerFunc(s.createLease)))
+	mux.Handle("/v1/lease", s.methodNotAllowed("POST"))
+
+	mux.Handle("POST /v1/lease/{id}/heartbeat", s.guarded(s.apiGate, http.HandlerFunc(s.heartbeat)))
+	mux.Handle("/v1/lease/{id}/heartbeat", s.methodNotAllowed("POST"))
+
+	mux.Handle("DELETE /v1/lease/{id}", s.guarded(s.apiGate, http.HandlerFunc(s.releaseLease)))
+	mux.Handle("/v1/lease/{id}", s.methodNotAllowed("DELETE"))
+
+	mux.Handle("PUT /v1/blobs/{hash}", s.gate(s.apiGate, http.HandlerFunc(s.putBlob)))
+	mux.Handle("HEAD /v1/blobs/{hash}", s.gate(s.apiGate, http.HandlerFunc(s.headBlob)))
+	mux.Handle("GET /v1/blobs/{hash}", s.gate(s.apiGate, http.HandlerFunc(s.getBlob)))
+	mux.Handle("/v1/blobs/{hash}", s.methodNotAllowed("GET, HEAD, PUT"))
+
+	// 提交与快照内容不参与清理暂停：提交的互斥由 Commit 的 flock 保证，
+	// 请求体与响应体的读写也不能握在锁里，否则一个慢客户端就能拖住回收。
+	mux.Handle("POST /v1/snapshots", s.gate(s.apiGate, http.HandlerFunc(s.createSnapshot)))
+	mux.Handle("GET /v1/snapshots", s.guarded(s.apiGate, http.HandlerFunc(s.listSnapshots)))
+	mux.Handle("/v1/snapshots", s.methodNotAllowed("GET, HEAD, POST"))
+
+	mux.Handle("GET /v1/snapshots/{seq}", s.gate(s.apiGate, http.HandlerFunc(s.getSnapshot)))
+	mux.Handle("/v1/snapshots/{seq}", s.methodNotAllowed("GET, HEAD"))
+
+	mux.Handle("GET /v1/metadata", s.guarded(s.apiGate, http.HandlerFunc(s.metadata)))
+	mux.Handle("/v1/metadata", s.methodNotAllowed("GET, HEAD"))
+
+	mux.HandleFunc("/v1/", s.notFound)
+}
+
+// panelRoutes 是管理面板的一端：页面、登录与 /admin/api。
+func (s *Server) panelRoutes(mux *http.ServeMux) {
 	// 页面与静态资源共用一个兜底，避免 "GET /" 与 "/assets/" 的匹配度互相冲突
-	s.mux.Handle("/", s.gate(s.staticGate, http.HandlerFunc(s.site)))
+	mux.Handle("/", s.gate(s.staticGate, http.HandlerFunc(s.site)))
 
 	// 登录单独限流：槽位在 login 内取（恒定等待也在槽位外），既不挤占 /v1 的配额，
 	// 也不让 Argon2 并发堆爆内存；这里不能再套一层 authGate，否则同一个 channel 会被取两次。
-	s.mux.Handle("POST /api/auth", http.HandlerFunc(s.login))
-	s.mux.Handle("/api/auth", s.methodNotAllowed("POST"))
+	mux.Handle("POST /api/auth", http.HandlerFunc(s.login))
+	mux.Handle("/api/auth", s.methodNotAllowed("POST"))
 
-	s.mux.Handle("GET /admin/api/namespaces", s.protected(s.adminNamespaces))
-	s.mux.Handle("GET /admin/api/namespaces/{name}/snapshots", s.protected(s.adminSnapshots))
+	mux.Handle("GET /admin/api/namespaces", s.protected(s.adminNamespaces))
+	mux.Handle("GET /admin/api/namespaces/{name}/snapshots", s.protected(s.adminSnapshots))
 	// 快照内容与 blob 下载不参与清理暂停：unlink 之后已打开的文件仍可读完
-	s.mux.Handle("GET /admin/api/namespaces/{name}/snapshots/{seq}", s.gate(s.apiGate, s.requireSession(http.HandlerFunc(s.adminSnapshot))))
-	s.mux.Handle("GET /admin/api/blob/{digest}", s.gate(s.apiGate, s.requireSession(http.HandlerFunc(s.adminBlob))))
+	mux.Handle("GET /admin/api/namespaces/{name}/snapshots/{seq}", s.gate(s.apiGate, s.requireSession(http.HandlerFunc(s.adminSnapshot))))
+	mux.Handle("GET /admin/api/blob/{digest}", s.gate(s.apiGate, s.requireSession(http.HandlerFunc(s.adminBlob))))
 
 	// 运维接口：回收是全局的，只认 GC_TOKEN，所以自己不能被暂停锁包住（TryLock 会拿不到写锁）。
 	// GC_TOKEN 为空时不注册，路径落到 404。
 	if s.app.Config.GCEnabled() {
-		s.mux.Handle("POST /admin/api/gc", s.gate(s.apiGate, http.HandlerFunc(s.collectGarbage)))
-		s.mux.Handle("/admin/api/gc", s.methodNotAllowed("POST"))
+		mux.Handle("POST /admin/api/gc", s.gate(s.apiGate, http.HandlerFunc(s.collectGarbage)))
+		mux.Handle("/admin/api/gc", s.methodNotAllowed("POST"))
 	}
-
-	s.mux.Handle("POST /v1/lease", s.guarded(s.apiGate, http.HandlerFunc(s.createLease)))
-	s.mux.Handle("/v1/lease", s.methodNotAllowed("POST"))
-
-	s.mux.Handle("POST /v1/lease/{id}/heartbeat", s.guarded(s.apiGate, http.HandlerFunc(s.heartbeat)))
-	s.mux.Handle("/v1/lease/{id}/heartbeat", s.methodNotAllowed("POST"))
-
-	s.mux.Handle("DELETE /v1/lease/{id}", s.guarded(s.apiGate, http.HandlerFunc(s.releaseLease)))
-	s.mux.Handle("/v1/lease/{id}", s.methodNotAllowed("DELETE"))
-
-	s.mux.Handle("PUT /v1/blobs/{hash}", s.gate(s.apiGate, http.HandlerFunc(s.putBlob)))
-	s.mux.Handle("HEAD /v1/blobs/{hash}", s.gate(s.apiGate, http.HandlerFunc(s.headBlob)))
-	s.mux.Handle("GET /v1/blobs/{hash}", s.gate(s.apiGate, http.HandlerFunc(s.getBlob)))
-	s.mux.Handle("/v1/blobs/{hash}", s.methodNotAllowed("GET, HEAD, PUT"))
-
-	// 提交与快照内容不参与清理暂停：提交的互斥由 Commit 的 flock 保证，
-	// 请求体与响应体的读写也不能握在锁里，否则一个慢客户端就能拖住回收。
-	s.mux.Handle("POST /v1/snapshots", s.gate(s.apiGate, http.HandlerFunc(s.createSnapshot)))
-	s.mux.Handle("GET /v1/snapshots", s.guarded(s.apiGate, http.HandlerFunc(s.listSnapshots)))
-	s.mux.Handle("/v1/snapshots", s.methodNotAllowed("GET, HEAD, POST"))
-
-	s.mux.Handle("GET /v1/snapshots/{seq}", s.gate(s.apiGate, http.HandlerFunc(s.getSnapshot)))
-	s.mux.Handle("/v1/snapshots/{seq}", s.methodNotAllowed("GET, HEAD"))
-
-	s.mux.Handle("GET /v1/metadata", s.guarded(s.apiGate, http.HandlerFunc(s.metadata)))
-	s.mux.Handle("/v1/metadata", s.methodNotAllowed("GET, HEAD"))
-
-	s.mux.HandleFunc("/v1/", s.notFound)
 }
 
 func (s *Server) livez(w http.ResponseWriter, _ *http.Request) {
