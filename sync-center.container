@@ -13,6 +13,11 @@ DropCapability=ALL
 Environment=TRUSTED_PROXIES=127.0.0.1/32,::1/128
 # Secret 等运行时变量从 %h/.env.%N 读取
 EnvironmentFile=%h/.env.%N
+# 面板单独监听，只发布到宿主机回环：只能经 SSH 隧道或宿主机上的反代访问，
+# 容器内的 0.0.0.0 是发布的前提（绑 127.0.0.1 时 podman 转发不进来）
+Environment=ADMIN_HOST=0.0.0.0
+Environment=ADMIN_PORT=8081
+PublishPort=127.0.0.1:8081:8081
 Volume=%N-data:/data
 HealthCmd=wget -q -O /dev/null http://127.0.0.1:8080/livez
 HealthInterval=30s

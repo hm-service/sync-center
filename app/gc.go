@@ -14,25 +14,34 @@ import (
 const GarbageGrace = time.Hour
 
 // CollectGarbage 阻塞等待清理权，供 gc 子命令使用。
-// 整个过程持写锁，请求会排队，因此引用集不会在扫描与删除之间变化。
+// 全程持写锁并持独占 flock，请求会排队，引用集不会在扫描与删除之间变化。
 func (d *Data) CollectGarbage(grace time.Duration) (int, error) {
 	d.gcMu.Lock()
 	defer d.gcMu.Unlock()
-	d.Guard.Lock()
-	defer d.Guard.Unlock()
-	return d.collectGarbage(grace)
+	return d.collectGarbageGuarded(grace)
 }
 
-// TryCollectGarbage 已有清理在跑时返回 ran=false；否则等当前请求结束再开始。
+// TryCollectGarbage 已有清理在跑、或拿不到写锁时返回 ran=false，不阻塞等待。
+// 只尝试一次，不等请求结束：等多久由客户端决定，不能让回收卡在这里。
 func (d *Data) TryCollectGarbage(grace time.Duration) (removed int, ran bool, err error) {
 	if !d.gcMu.TryLock() {
 		return 0, false, nil
 	}
 	defer d.gcMu.Unlock()
-	d.Guard.Lock()
+	if !d.Guard.TryLock() {
+		return 0, false, nil
+	}
 	defer d.Guard.Unlock()
 	removed, err = d.collectGarbage(grace)
 	return removed, true, err
+}
+
+// collectGarbageGuarded 先持写锁再取独占 flock，与 Commit 的加锁顺序一致，
+// 否则提交持共享锁、回收持写锁会让两者互等。
+func (d *Data) collectGarbageGuarded(grace time.Duration) (int, error) {
+	d.Guard.Lock()
+	defer d.Guard.Unlock()
+	return d.collectGarbage(grace)
 }
 
 func (d *Data) collectGarbage(grace time.Duration) (int, error) {

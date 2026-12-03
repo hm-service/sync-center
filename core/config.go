@@ -77,8 +77,10 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Port = port
-	if cfg.AdminEnabled() && adminHost == cfg.Host && adminPort == cfg.Port {
-		return Config{}, fmt.Errorf("ADMIN_HOST:ADMIN_PORT must differ from HOST:PORT")
+	// 同一端口上两个监听必然冲突（含 0.0.0.0 与具体地址、以及 IPv4 映射形式），
+	// 只比字符串会让它在运行期才以 bind 失败的形式暴露
+	if cfg.AdminEnabled() && adminPort == cfg.Port {
+		return Config{}, fmt.Errorf("ADMIN_PORT must differ from PORT, both are %d", adminPort)
 	}
 	if cfg.MaxAuth, err = intEnv("MAX_AUTH_CONCURRENCY", defaultMaxAuth, 1, 1<<20); err != nil {
 		return Config{}, err
@@ -147,11 +149,14 @@ func adminEnv() (string, int, error) {
 	if host == "" && portText == "" {
 		return "", 0, nil
 	}
+	// 先校验给出的值再判成对：只填了 ADMIN_HOST=localhost 时报的是地址不合法，不是「没成对」
+	if host != "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", 0, fmt.Errorf("ADMIN_HOST must be an IP address, got %q", host)
+		}
+	}
 	if host == "" || portText == "" {
 		return "", 0, fmt.Errorf("ADMIN_HOST and ADMIN_PORT must be set together")
-	}
-	if _, err := netip.ParseAddr(host); err != nil {
-		return "", 0, fmt.Errorf("ADMIN_HOST must be an IP address, got %q", host)
 	}
 	port, err := intEnv("ADMIN_PORT", 0, 1, 65535)
 	if err != nil {

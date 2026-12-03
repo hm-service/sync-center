@@ -36,14 +36,18 @@ build: frontend
     done
     ls -l {{ DIST }}
 
-# 提交前跑一遍：Go 的 vet + test，加前端的类型检查（缺前端依赖会按锁文件装一次）
-check: vet test
+# 提交前跑一遍：Go 的 vet + race test，加前端的类型检查（缺前端依赖会按锁文件装一次）
+check: vet race
     cd frontend && pnpm install --frozen-lockfile
     cd frontend && pnpm typecheck
 
 # 跑全部测试（没有前端产物就先造占位，Go 的测试不需要真前端）
 test: frontend-stub
     go test ./... -count=1
+
+# 带竞态检测跑全部测试：锁顺序、并发闸门的问题只有在这里才会暴露
+race: frontend-stub
+    go test ./... -race -count=1
 
 # go vet
 vet: frontend-stub

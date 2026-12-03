@@ -308,3 +308,58 @@ func TestEachManifestReportsDamagedFile(t *testing.T) {
 		t.Fatalf("DamagedError = %+v", damaged)
 	}
 }
+
+// 首行合法、正文某行损坏：回收必须照样识别成 DamagedError，而不是一个普通错误。
+func TestEachManifestReportsDamagedBody(t *testing.T) {
+	store := testStore(t)
+	if _, err := store.Commit("default", nil, testManifest("a.txt", "b.txt"), 3, nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	path := filepath.Join(store.root, "default", "00000001.jsonl")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	lines := bytes.SplitAfter(content, []byte("\n"))
+	lines[1] = []byte("{not json}\n")
+	if err := os.WriteFile(path, bytes.Join(lines, nil), 0o600); err != nil {
+		t.Fatalf("write damaged body: %v", err)
+	}
+
+	err = store.EachManifest(func(Manifest) error { return nil })
+	var damaged *DamagedError
+	if !errors.As(err, &damaged) {
+		t.Fatalf("EachManifest() error = %v, want *DamagedError", err)
+	}
+	if damaged.Namespace != "default" || damaged.File != "00000001.jsonl" {
+		t.Fatalf("DamagedError = %+v", damaged)
+	}
+}
+
+// Check 必须在写出之前发现坏行，否则调用方已经发出了 200。
+func TestCheckReportsDamagedBody(t *testing.T) {
+	store := testStore(t)
+	if _, err := store.Commit("default", nil, testManifest("a.txt", "b.txt"), 3, nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	path := filepath.Join(store.root, "default", "00000001.jsonl")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	lines := bytes.SplitAfter(content, []byte("\n"))
+	lines[2] = []byte("{not json}\n")
+	if err := os.WriteFile(path, bytes.Join(lines, nil), 0o600); err != nil {
+		t.Fatalf("write damaged body: %v", err)
+	}
+
+	snapshot, err := store.Open("default", 1)
+	if err != nil || snapshot == nil {
+		t.Fatalf("Open() = %v, %v", snapshot, err)
+	}
+	defer snapshot.Close()
+	var damaged *DamagedError
+	if err := snapshot.Check(); !errors.As(err, &damaged) {
+		t.Fatalf("Check() error = %v, want *DamagedError", err)
+	}
+}

@@ -142,7 +142,7 @@ func (s *Server) livez(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 	if s.app.Config.ReadyToken != "" && r.URL.Query().Get("token") != s.app.Config.ReadyToken {
-		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.readyz-token")
+		s.fail(w, r, http.StatusUnauthorized, "READYZ_TOKEN_INVALID", "error.readyz-token")
 		return
 	}
 	if err := s.app.Snapshots.Probe(); err != nil {
@@ -195,10 +195,8 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 // fail 输出本地化后的错误；错误码保持英文，供客户端做分支判断。
+// WWW-Authenticate 不在这里设置：只有真正的 Bearer 鉴权才该带它，/readyz 用的是查询参数。
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, status int, code, key string, args ...any) {
-	if status == http.StatusUnauthorized {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sync-center"`)
-	}
 	httpx.Fail(w, status, code, i18n.T(language(r), key, args...))
 }
 
@@ -217,6 +215,8 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 	s.fail(w, r, http.StatusNotFound, "NOT_FOUND", "error.not-found")
 }
 
+// protected 是面板读取元数据的标准包装：闸门 + 暂停读锁 + 会话校验。
+// 任何耗时长或由客户端控制节奏的路径都不要用它，见 guarded 的说明。
 func (s *Server) protected(handler http.HandlerFunc) http.Handler {
 	return s.guarded(s.apiGate, s.requireSession(handler))
 }
@@ -267,7 +267,7 @@ var (
 func (s *Server) require(w http.ResponseWriter, r *http.Request, write bool) (core.Principal, bool) {
 	p, err := s.principal(r)
 	if err != nil {
-		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.unauthorized")
+		s.fail(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "error.unauthorized")
 		return core.Principal{}, false
 	}
 	if write && !p.CanWrite {

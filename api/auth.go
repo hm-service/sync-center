@@ -23,6 +23,25 @@ type authRequest struct {
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	// 先读完请求体再取槽位：槽位只该覆盖 argon2 校验，不能由发得慢的客户端占住
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(authReadTimeout))
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	var request authRequest
+	decodeErr := json.NewDecoder(r.Body).Decode(&request)
+	_ = controller.SetReadDeadline(time.Time{})
+	if decodeErr != nil {
+		// 请求体不合法时没有口令可校验：既不用等恒定时间，也不该留下登录日志
+		s.fail(w, r, http.StatusBadRequest, "INVALID_BODY", "error.invalid-body")
+		return
+	}
+	if request.Token == "" {
+		// 空口令同样算一次校验：若立即返回，响应时间就成了「口令是否为空」的信道
+		s.waitVerification(started)
+		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.invalid-token")
+		return
+	}
+
 	select {
 	case s.authGate <- struct{}{}:
 	case <-r.Context().Done():
@@ -31,29 +50,16 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusServiceUnavailable, "BUSY", "error.busy")
 		return
 	}
-
-	controller := http.NewResponseController(w)
-	_ = controller.SetReadDeadline(time.Now().Add(authReadTimeout))
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
-	var request authRequest
-	decodeErr := json.NewDecoder(r.Body).Decode(&request)
-	valid := decodeErr == nil && request.Token != ""
-	if valid {
-		s.argonGate <- struct{}{}
-		valid = core.VerifySecret(s.app.Config.AuthHash, request.Token)
-		<-s.argonGate
-	}
+	s.argonGate <- struct{}{}
+	valid := core.VerifySecret(s.app.Config.AuthHash, request.Token)
+	<-s.argonGate
 	<-s.authGate
-	_ = controller.SetReadDeadline(time.Time{})
 
 	// 恒定耗时的等待放在槽位之外，登录失败不会拖住其他登录
 	s.waitVerification(started)
-	s.logger.Info("login", "success", valid, "client_ip", httpx.ClientIP(r, s.app.Config.TrustedProxies))
-	if decodeErr != nil {
-		s.fail(w, r, http.StatusBadRequest, "INVALID_BODY", "error.invalid-body")
-		return
-	}
 	if !valid {
+		// 成功登录不打日志：反过来，日志里出现的就是需要关注的尝试
+		s.logger.Warn("login failed", "client_ip", httpx.ClientIP(r, s.app.Config.TrustedProxies))
 		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.invalid-token")
 		return
 	}
@@ -84,8 +90,12 @@ func (s *Server) waitVerification(started time.Time) {
 	}
 }
 
+// secureRequest 只在直连对端可信时才采信 X-Forwarded-Proto，否则任何人都能让服务下发 Secure cookie。
 func (s *Server) secureRequest(r *http.Request) bool {
-	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+	if r.TLS != nil {
+		return true
+	}
+	return httpx.Trusted(r, s.app.Config.TrustedProxies) && r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
 func (s *Server) sessionToken(r *http.Request) string {
@@ -107,7 +117,7 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authenticated(r) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="sync-center"`)
-			s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.auth-required")
+			s.fail(w, r, http.StatusUnauthorized, "AUTH_REQUIRED", "error.auth-required")
 			return
 		}
 		next.ServeHTTP(w, r)

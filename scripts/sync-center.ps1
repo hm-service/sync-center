@@ -107,6 +107,13 @@ function Invoke-Api {
     }
 }
 
+function Get-ErrorCode {
+    # 错误体是 {"code","detail"}；解析不出来时返回空串，让调用方按状态码兜底
+    param($Response)
+    if ([string]::IsNullOrWhiteSpace($Response.Content)) { return '' }
+    try { return ($Response.Content | ConvertFrom-Json -AsHashtable).code } catch { return '' }
+}
+
 function Get-RemoteSnapshot {
     # 先取元信息：地址写错（例如把面板地址当 API）时会在这里直接报错，
     # 而不是把 404 当成"远端没有快照"继续往下跑
@@ -133,7 +140,8 @@ function Get-Lease {
         if ($response.Status -eq 201) {
             return ($response.Content | ConvertFrom-Json -AsHashtable).leaseId
         }
-        if ($response.Status -eq 423) {
+        # 423 也用于 GC_RUNNING，按 code 区分，不能只看状态码
+        if ($response.Status -eq 423 -and (Get-ErrorCode $response) -eq 'LEASED') {
             Write-Host 'namespace 被占用，5 秒后重试'
             Start-Sleep -Seconds 5
             continue
@@ -344,7 +352,7 @@ function Invoke-Push {
 
     $body = [System.Text.Encoding]::UTF8.GetBytes($payload)
     $response = Invoke-Api -Method Post -Path '/v1/snapshots' -Body $body
-    if ($response.Status -eq 409) { throw '远端 head 已变化，请重新运行' }
+    if ($response.Status -eq 409 -and (Get-ErrorCode $response) -eq 'CONFLICT') { throw '远端 head 已变化，请重新运行' }
     if ($response.Status -ne 201) { throw "提交失败：$($response.Status) $($response.Content)" }
 
     $result = $response.Content | ConvertFrom-Json -AsHashtable

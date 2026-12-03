@@ -17,11 +17,6 @@ import (
 	"sync-center/core"
 )
 
-const (
-	testAuthToken = "panel_token_for_test"
-	testGCToken   = "gc_token_for_test"
-)
-
 func testServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	hash, err := core.HashSecret(testAuthToken)

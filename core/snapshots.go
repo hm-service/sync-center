@@ -170,6 +170,8 @@ func (s *SnapshotStore) Info(name string) (NamespaceInfo, []string, error) {
 // Snapshot 是已定位并打开的快照文件，读取时逐行流式处理。
 type Snapshot struct {
 	Meta    SnapshotMeta
+	Name    string
+	File    string
 	file    *os.File
 	scanner *bufio.Scanner
 }
@@ -201,11 +203,25 @@ func (s *SnapshotStore) Open(name string, seq int64) (*Snapshot, error) {
 		file.Close()
 		return nil, fmt.Errorf("%s: seq %d does not match file name", filepath.Base(path), meta.Seq)
 	}
-	return &Snapshot{Meta: meta, file: file, scanner: scanner}, nil
+	return &Snapshot{Meta: meta, Name: name, File: filepath.Base(path), file: file, scanner: scanner}, nil
 }
 
 func (s *Snapshot) Close() error {
 	return s.file.Close()
+}
+
+// Check 逐行校验剩余内容，开销随快照大小线性增长，但一次只占一行内存。
+// 调用方在写响应头之前先调用它，把损坏变成 409 而不是半个 JSON。
+func (s *Snapshot) Check() error {
+	for s.scanner.Scan() {
+		if !json.Valid(s.scanner.Bytes()) {
+			return &DamagedError{Namespace: s.Name, File: s.File}
+		}
+	}
+	if err := s.scanner.Err(); err != nil {
+		return &DamagedError{Namespace: s.Name, File: s.File}
+	}
+	return nil
 }
 
 // WriteJSON 把快照写成 API 响应结构，逐行转发，不把 manifest 读进内存。
@@ -216,18 +232,23 @@ func (s *Snapshot) WriteJSON(w io.Writer) error {
 	}
 	first := true
 	for s.scanner.Scan() {
+		line := s.scanner.Bytes()
+		// 逐行校验：坏行原样写出去会拼出非法 JSON，客户端只能看到一个整体失败
+		if !json.Valid(line) {
+			return &DamagedError{Namespace: s.Name, File: s.File}
+		}
 		if !first {
 			if _, err := io.WriteString(w, ","); err != nil {
 				return err
 			}
 		}
 		first = false
-		if _, err := w.Write(s.scanner.Bytes()); err != nil {
+		if _, err := w.Write(line); err != nil {
 			return err
 		}
 	}
 	if err := s.scanner.Err(); err != nil {
-		return err
+		return &DamagedError{Namespace: s.Name, File: s.File}
 	}
 	_, err := io.WriteString(w, "]}}\n")
 	return err
@@ -422,11 +443,15 @@ func (s *SnapshotStore) readManifest(name string, seq int64) (Manifest, error) {
 	for snapshot.scanner.Scan() {
 		var entry Entry
 		if err := json.Unmarshal(snapshot.scanner.Bytes(), &entry); err != nil {
-			return Manifest{}, fmt.Errorf("%s/%d: %w", name, seq, err)
+			// 与首行损坏同等对待：回收看不见这里的引用，必须拒绝执行
+			return Manifest{}, &DamagedError{Namespace: name, File: filepath.Base(s.file(name, seq))}
 		}
 		manifest.Files = append(manifest.Files, entry)
 	}
-	return manifest, snapshot.scanner.Err()
+	if err := snapshot.scanner.Err(); err != nil {
+		return Manifest{}, &DamagedError{Namespace: name, File: filepath.Base(s.file(name, seq))}
+	}
+	return manifest, nil
 }
 
 // Probe 在 namespaces 目录下创建并删除临时文件，并核对数据目录与文件的权限，供 /readyz 使用。

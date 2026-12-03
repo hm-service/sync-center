@@ -45,7 +45,9 @@ AUTH_TOKEN=<面板口令> READYZ_TOKEN=<就绪探针令牌>
 
 token 主体为 16-128 位字母、数字或下划线，namespace 名称为 1-63 位字母、数字或横线；不满足时启动直接失败，不会带着宽松的配置跑起来。
 
-面板默认与 `/v1` 共用监听；同时设置 `ADMIN_HOST` 与 `ADMIN_PORT` 时，页面、`/api/auth` 与 `/admin/api` 改到该地址单独监听，主监听只剩 `/livez`、`/readyz` 与 `/v1`。
+面板默认与 `/v1` 共用监听；同时设置 `ADMIN_HOST` 与 `ADMIN_PORT` 时，页面、`/api/auth` 与 `/admin/api` 改到该地址单独监听，主监听只剩 `/livez`、`/readyz` 与 `/v1`，`/`、`/admin`、`/assets/*` 在主监听上返回 404。两个监听必须使用不同端口，同一个地址与端口会直接拒绝启动。
+
+拆分后会话 cookie 只在面板监听上有效：两个端口属于不同 origin，主监听不接受面板会话，`/v1` 仍只认 namespace token。面板入口因此随拆分地址变化，`sync-center.container` 把 `8081` 发布到宿主机回环（`127.0.0.1:8081`），只能经 SSH 隧道或宿主机上的反向代理访问。
 
 ## 测试
 
@@ -63,9 +65,11 @@ python3 ../sync-center/tests/smoke.py   # 默认连 127.0.0.1:18080
 
 ## 垃圾回收
 
-服务按 `GC_INTERVAL`（默认 86400 秒）自动回收，启动后先跑一次；设成 0 就只保留手动触发（手动触发要求设置 `GC_TOKEN`，两者都没配时只剩停服时的 `gc` 子命令）。清理期间请求会短暂排队，通常只有毫秒级。删除不再被任何存活快照引用、且超过一小时没有变动的 blob，以及残留的临时文件。
+服务按 `GC_INTERVAL`（默认 86400 秒）自动回收，启动后先跑一次；设成 0 就只保留手动触发（手动触发要求设置 `GC_TOKEN`，两者都没配时只剩停服时的 `gc` 子命令，启动时会打一条 WARN）。清理期间请求会短暂排队，通常只有毫秒级。删除不再被任何存活快照引用、且超过一小时没有变动的 blob，以及残留的临时文件。
 
-回收跨 namespace，无法用 namespace token 授权，因此手动触发只认 `GC_TOKEN`。设了它才会开放接口，留空时该路径不存在（面板独立监听时地址改成 `ADMIN_HOST:ADMIN_PORT`）：
+定时回收与接口触发只尝试获取写锁，不当场阻塞：已有请求持有读锁时跳过本轮，接口返回 423 `GC_RUNNING`，定时任务打一条 `garbage collection skipped` 的 WARN。`gc` 子命令则一直等到拿到写锁，适合停服维护。
+
+回收跨 namespace，无法用 namespace token 授权，因此手动触发只认 `GC_TOKEN`。设了它才会开放接口，留空时该路径不存在。地址跟着面板监听走：共用监听时是 `8080`，拆分后是 `ADMIN_HOST:ADMIN_PORT`（Quadlet 部署按单元发布的是 `127.0.0.1:8081`）：
 
 ```bash
 curl -X POST http://127.0.0.1:8080/admin/api/gc \

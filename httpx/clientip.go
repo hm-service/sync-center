@@ -35,6 +35,11 @@ func ClientIP(r *http.Request, trusted []netip.Prefix) string {
 	return peer.String()
 }
 
+// Trusted 报告直连对端是否位于可信代理内；只有这时才该采信转发头。
+func Trusted(r *http.Request, trusted []netip.Prefix) bool {
+	return trustedAddr(remoteIP(r.RemoteAddr), trusted)
+}
+
 func remoteIP(remoteAddr string) netip.Addr {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {

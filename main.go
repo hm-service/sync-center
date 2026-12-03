@@ -54,7 +54,7 @@ func main() {
 		logger.Info("gc api disabled", "reason", "GC_TOKEN is empty")
 	}
 	if config.GCInterval == 0 && !config.GCEnabled() {
-		// 两条回收路径都关掉了，blob 只会涨；让运维在日志里看到，而不是等磁盘满
+		// 自动与 HTTP 手动回收都没开，blob 只会涨；让运维在日志里看到，而不是等磁盘满
 		logger.Warn("garbage collection is disabled", "reason", "GC_INTERVAL=0 and GC_TOKEN is empty: only the gc subcommand can collect")
 	}
 
@@ -133,7 +133,8 @@ func runGarbageCollector(data *app.Data, interval time.Duration, logger *slog.Lo
 			return
 		}
 		if !ran {
-			// 上一次还没跑完（或正好有 API 触发），跳过本轮
+			// 上一轮还没跑完、API 正在回收，或有请求正持读锁：跳过本轮，下一轮再来
+			logger.Warn("garbage collection skipped", "reason", "another collection is running or a request holds the read lock")
 			return
 		}
 		logger.Info("garbage collected",

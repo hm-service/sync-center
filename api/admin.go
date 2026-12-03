@@ -102,7 +102,7 @@ func (s *Server) adminBlob(w http.ResponseWriter, r *http.Request) {
 // 回收跨 namespace，无法用 namespace token 授权，只认 GC_TOKEN。
 func (s *Server) collectGarbage(w http.ResponseWriter, r *http.Request) {
 	if !s.gcAuthorized(r) {
-		s.fail(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "error.unauthorized")
+		s.fail(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "error.unauthorized")
 		return
 	}
 	started := time.Now()

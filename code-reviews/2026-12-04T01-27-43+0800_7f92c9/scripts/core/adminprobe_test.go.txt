@@ -1,0 +1,31 @@
+// 评审探针：直接观察 core.adminEnv 的错误顺序，不修改生产代码。
+// 由 probe-admin-env-order.sh 临时复制为 core/zz_adminprobe_review_test.go 后运行，运行完毕即删除。
+package core
+
+import (
+	"testing"
+)
+
+func TestReviewAdminEnv(t *testing.T) {
+	cases := []struct {
+		name     string
+		host     string
+		port     string
+		setPort  bool
+	}{
+		{"ADMIN_HOST=localhost, ADMIN_PORT 未设", "localhost", "", false},
+		{"ADMIN_HOST=localhost, ADMIN_PORT=18113", "localhost", "18113", true},
+		{"ADMIN_HOST=127.0.0.1, ADMIN_PORT 未设", "127.0.0.1", "", false},
+		{"ADMIN_PORT=18113, ADMIN_HOST 未设", "", "18113", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("ADMIN_HOST", c.host)
+			if c.setPort {
+				t.Setenv("ADMIN_PORT", c.port)
+			}
+			host, port, err := adminEnv()
+			t.Logf("ADMIN_HOST=%q ADMIN_PORT(set)=%v -> host=%q port=%d err=%v", c.host, c.setPort, host, port, err)
+		})
+	}
+}

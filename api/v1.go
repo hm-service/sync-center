@@ -121,7 +121,7 @@ func (s *Server) headBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	// 204 响应不能带 Content-Length，HEAD 只表示存在性
 	if _, exists := s.app.Blobs.Stat(hash); !exists {
-		s.fail(w, r, http.StatusNotFound, "NOT_FOUND", "error.blob-not-found")
+		s.fail(w, r, http.StatusNotFound, "BLOB_NOT_FOUND", "error.blob-not-found")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -138,7 +138,7 @@ func (s *Server) getBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	path := s.app.Blobs.Path(hash)
 	if _, err := os.Stat(path); err != nil {
-		s.fail(w, r, http.StatusNotFound, "NOT_FOUND", "error.blob-not-found")
+		s.fail(w, r, http.StatusNotFound, "BLOB_NOT_FOUND", "error.blob-not-found")
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -244,10 +244,10 @@ func (s *Server) latestSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(metas) == 0 {
-		s.fail(w, r, http.StatusNotFound, "NOT_FOUND", "error.no-snapshot")
+		s.fail(w, r, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", "error.no-snapshot")
 		return
 	}
-	s.serveSnapshot(w, r, p.Namespace, metas[0].Seq, "NOT_FOUND", "error.no-snapshot")
+	s.serveSnapshot(w, r, p.Namespace, metas[0].Seq, "SNAPSHOT_NOT_FOUND", "error.no-snapshot")
 }
 
 func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -286,10 +286,10 @@ func (s *Server) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	seq, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || seq < 1 {
-		s.fail(w, r, http.StatusNotFound, "NOT_FOUND", "error.snapshot-not-found")
+		s.fail(w, r, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", "error.snapshot-not-found")
 		return
 	}
-	s.serveSnapshot(w, r, p.Namespace, seq, "NOT_FOUND", "error.snapshot-not-found")
+	s.serveSnapshot(w, r, p.Namespace, seq, "SNAPSHOT_NOT_FOUND", "error.snapshot-not-found")
 }
 
 func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +329,32 @@ func (s *Server) serveSnapshot(w http.ResponseWriter, r *http.Request, namespace
 	snapshot, err := s.app.Snapshots.Open(namespace, seq)
 	if err != nil {
 		s.logger.Error("read snapshot", "namespace", namespace, "seq", seq, "error", err)
+		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
+		return
+	}
+	if snapshot == nil {
+		s.fail(w, r, http.StatusNotFound, code, key)
+		return
+	}
+	// 先完整校验再写状态码：坏行一旦泄漏到响应体，客户端拿到的就是非法 JSON，
+	// 而那时 200 已经发出去了，改不回错误
+	if err := snapshot.Check(); err != nil {
+		snapshot.Close()
+		var damaged *core.DamagedError
+		if errors.As(err, &damaged) {
+			s.logger.Error("damaged snapshot", "namespace", namespace, "seq", seq, "file", damaged.File)
+			s.fail(w, r, http.StatusConflict, "DAMAGED_SNAPSHOT", "error.damaged-snapshot", damaged.Namespace+"/"+damaged.File)
+			return
+		}
+		s.logger.Error("read snapshot", "namespace", namespace, "seq", seq, "error", err)
+		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
+		return
+	}
+	// Check 用掉了一个 scanner，写出要重新打开；文件在 Check 与重开之间被 prune 掉就当作不存在
+	snapshot.Close()
+	snapshot, err = s.app.Snapshots.Open(namespace, seq)
+	if err != nil {
+		s.logger.Error("reopen snapshot", "namespace", namespace, "seq", seq, "error", err)
 		s.fail(w, r, http.StatusInternalServerError, "INTERNAL", "error.internal")
 		return
 	}

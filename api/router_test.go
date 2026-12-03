@@ -67,8 +67,3 @@ func TestAdminSplit(t *testing.T) {
 		})
 	}
 }
-
-// 不跟随重定向：面板未登录时 /admin 的 302 本身就是被检查的行为。
-var client = &http.Client{
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
