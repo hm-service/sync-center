@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Sync Center">
+  <rect width="64" height="64" rx="14" fill="#14181e"/>
+  <path d="M13 20H38" fill="none" stroke="#5aa9d6" stroke-width="7"/>
+  <path d="M38 11 52 20 38 29Z" fill="#5aa9d6"/>
+  <path d="M51 44H26" fill="none" stroke="#8791a0" stroke-width="7"/>
+  <path d="M26 35 12 44 26 53Z" fill="#8791a0"/>
+</svg>

@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Sync Center">
-  <!-- C · 双向同步箭头（⇄） -->
-  <rect width="64" height="64" rx="14" fill="#1d4ed8"/>
-  <path d="M13 20H38" fill="none" stroke="#ffffff" stroke-width="7"/>
-  <path d="M38 11 52 20 38 29Z" fill="#ffffff"/>
-  <path d="M51 44H26" fill="none" stroke="#ffffff" stroke-width="7"/>
-  <path d="M26 35 12 44 26 53Z" fill="#ffffff"/>
-</svg>

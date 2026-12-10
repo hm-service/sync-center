@@ -1,356 +1,506 @@
-# sync-center 设计
+# sync-center v2 设计
 
-通用同步中心，用于在多台设备之间同步文件树。服务端只负责保存不可变快照并按请求返回内容；同步策略、冲突取舍、删除保护全部由客户端脚本承担。
+服务端保存按 namespace 组织的只追加车道，以及全局去重的 blob。车道之间彻底独立：一次上传只改变发起车道自己的历史，服务端不做合并、不做收敛。跨车道内容由客户端 `down --namespace/--deviceId` 指定来源、再 `up --force` 推回的方式引入。
+
+本文件描述当前实现。v1 的旧接口与旧存储不再兼容。
 
 ## 1. 范围
 
 服务端提供：
 
-- 内容寻址的 blob 存储，跨快照、跨 namespace 去重；
-- 快照级版本控制，每次推送产生一个不可变快照；
-- 每 namespace 严格串行的提交，通过租约实现；
-- Bearer token 认证，token 决定 namespace 与读写权限。
+- 设备绑定：`deviceId` 首次写入时绑定请求公钥，无需事先注册；
+- 每台设备在任意 namespace 下一条只追加车道，快照不可变；
+- 按 sha256 寻址的 blob，全局一份，跨 namespace 去重；
+- 请求完整性与身份由 ed25519 签名保证，服务端不保存任何共享密钥；
+- 管理面：浏览设备与车道、打标签、触发回收；
+- 浏览用前端，随二进制内嵌。
 
-持久化的只有 namespace 与 snapshot。blob 以文件形式存放，不单独建表；token 与租约只存在于内存。
-
-服务端不提供：冲突合并、删除传播决策、WebDAV、多副本、端到端加密、细粒度权限。
+服务端不提供：设备注册表与设备名、跨车道合并、冲突解决、删除传播、路径级权限、端到端加密。
 
 ## 2. 模型
 
-![数据模型](docs/model.svg)
+| 概念 | 说明 |
+|---|---|
+| device | `deviceId` 与公钥的绑定，全局唯一，跨 namespace 生效。首次写入时以 TOFU 方式建立；换公钥写同一 `deviceId` 得到 `403 DEVICE_OWNED` |
+| namespace | 车道的分组，字符规范与 `deviceId` 相同；首次写入即存在，无需创建 |
+| lane | `namespace/deviceId`，一条只追加的历史，`seq` 从 1 开始 |
+| snapshot | 车道上的一个点，内容是完整文件清单，不可变；`parent` 指向前一个 `seq`，`0` 表示首条 |
+| blob | 按 sha256 寻址的字节，不可变，全局共享 |
+| tag | `(namespace, deviceId, seq)` 到 `name` 的一对一映射，每条快照最多一个标签；存 SQLite，名称 1-64 个字母、数字、点、下划线或连字符 |
+| head | 车道当前最大的 `seq`，`0` 表示空车道；由快照目录推导，不单独持久化 |
 
-- **namespace**：一组同步数据的边界，对应一个客户端配置的同步目标。
-- **snapshot**：一次推送的完整状态，用一份 manifest 描述，创建后不可修改。
-- **manifest**：快照的文件清单，记录 `path → blob` 映射，是快照内容的唯一来源。
-- **blob**：按 sha256 寻址的文件内容，全局共享，不可变。
-- **lease**：提交意图的互斥凭据，只存在于内存。
+没有 owner 字段，也没有公钥注册表：公钥是身份，`deviceId` 是它占用的名字。
 
-版本号使用每 namespace 自增的 `seq`，不使用时间戳。`seq` 同时是对外暴露的快照标识，表的主键只在内部使用。
+### 准入
 
-### manifest
+| 请求 | 条件 | 失败 |
+|---|---|---|
+| `GET /api/v2/{ns}/{dev}` | 设备已绑定且公钥一致 | `404 LANE_UNKNOWN` / `403 DEVICE_OWNED` |
+| 读快照、读 blob、`HEAD` blob | 签名有效 | `401` |
+| 提交快照 | 绑定成功（首次即绑定） | `403 DEVICE_OWNED` |
+| 上传 blob | 未绑定时放行；已绑定需一致 | `403 DEVICE_OWNED` |
 
-```json
-{
-  "files": [
-    {"path": "notes/todo.md", "hash": "<hex64>", "size": 123, "mode": 420, "mtime": 1794419423123}
-  ]
-}
+blob 上传对未绑定设备放行，是为了让首次同步先传内容、再在提交时完成绑定。
+
+## 3. 签名
+
+设备持有一对 ed25519 密钥，私钥只存在于本地。请求头：
+
+| 头 | 出现于 | 内容 |
+|---|---|---|
+| `X-Syncc-Pubkey` | 全部 | base64 ed25519 公钥 |
+| `X-Syncc-Signature` | 全部 | base64 标准编码的 64 字节签名 |
+| `X-Syncc-Time` | 读 | Unix 毫秒 |
+| `X-Syncc-Nonce` | 写 | 单调递增的整数，客户端用毫秒时间戳 |
+
+被签名消息由字段以 `\0` 连接，字段内不含 `\0`，拼接无歧义；数字一律十进制，无前导零。
+
+```
+manifest = "sync-center/v2/manifest" \0 namespace \0 deviceId \0 nonce \0 条目串
+blob     = "sync-center/v2/blob" \0 namespace \0 deviceId \0 nonce \0 sha256
+read     = "sync-center/v2/read" \0 namespace \0 deviceId \0 time \0 method \0 path
+
+条目串 = 按 path 的 UTF-8 字节序排序后逐条拼接：
+         path \0 sha256 \0 size \0 mode \0 mtime \n
 ```
 
-服务端在写入前按 `path` 的 UTF-8 字节序排序，并序列化为不含空白字符的 JSON。客户端无需保证顺序。`mode` 可省略，默认 0644。`mtime` 为文件的 Unix 毫秒时间戳，由客户端提供，服务端只保存和返回，用于客户端的冲突处理；缺失时按 0 处理。
+`namespace` 与 `deviceId` 都参与签名，同一份内容换一条车道提交不会得到相同签名。读请求使用 `X-Syncc-Time`，窗口 ±600 秒，超出返回 `401 TIME_SKEW`；读不需要 nonce，重放同一请求得到相同响应。
 
-## 3. 存储布局
+写请求的 nonce 在车道内严格递增，否则 `409 NONCE_REPLAY`。服务端只在进程内记录 nonce（`map[string]uint64`），重启后归零；这不放松任何校验：重放旧提交必然因 `parent` 不等于当前 `head` 而得到 `412 REF_MOVED`，内容相同的提交走幂等分支，不产生新快照。
+
+`POST /snapshots` 先解析 JSON 再验签，请求体上限 64 MiB；blob 上传先验签再收流，并用 `Content-Length` 提前拒绝超限请求。
+
+## 4. 存储布局
 
 ```
 data/
-  blobs/
-  namespaces/
-    default/
-      00000022.jsonl
-      00000023.jsonl
-  tmp/
+├── meta.db (+ -shm/-wal)          设备绑定与标签
+├── namespaces/<ns>/<deviceId>/00000001.jsonl
+├── blobs/<sha256[0:2]>/<sha256[2:4]>/<sha256>
+└── tmp/
 ```
 
-每个快照一个 JSONL 文件，首行是元数据，其余每行一个文件条目。文件名只承载 `seq`，元数据只存在于文件里；head 是目录中 `seq` 最大的那个文件，不需要额外的指针文件。
+目录权限 0700，文件 0600。`meta.db` 在首次建表后 chmod 0600，避免 SQLite 以默认权限创建。
 
-按行组织而不是把整个 manifest 存成单个 JSON 文档：读取、提交比对、垃圾回收都按行流式进行，服务端不必把 manifest 读进内存，`head -1` 也能直接看到元数据。
-
-blob 以流式方式写入临时位置，内容哈希与长度校验通过后原子移入正式位置；校验失败时丢弃临时内容。blob 的元数据由文件系统提供。
-
-写入与改名之后都执行 `fsync`（文件一次、目录一次），避免崩溃时留下“文件名存在但内容为空”的截断文件。
-
-blob 不压缩。传输压缩由 HTTP 层处理。
-
-## 4. 快照文件
+快照文件名 `%08d.jsonl`，补零只为目录整齐，排序按数值解析；读取首行后与文件名中的 `seq` 比对，不一致视为损坏。
 
 ```
-{"seq":22,"createdAt":1762870000,"totalBytes":55445562}
-{"path":"notes/todo.md","hash":"<hex64>","size":123,"mode":420,"mtime":1794419423123}
+{"seq":12,"createdAt":1762870000,"parent":11,"nonce":1765000000123,"totalBytes":812345}
+{"path":"notes/todo.md","sha256":"<hex64>","size":123,"mode":420,"mtime":1794419423123}
 ```
 
-首行是 `seq`、`createdAt`（Unix 秒）与 `totalBytes`（各条目 `size` 之和）。之后每行一个条目，字段与 API 中的 manifest 条目一致，顺序固定，条目按 `path` 的 UTF-8 字节序排序。
+条目按 `path` 的 UTF-8 字节序排序；`createdAt` 是 Unix 秒，`mtime` 是 Unix 毫秒，`mode` 只含权限位。
 
-文件名是 `%08d.jsonl`，补零只为目录整齐，排序仍按数值解析。读取首行后与文件名中的 `seq` 比对，不一致视为损坏。
+写入流程：`tmp/` 下写临时文件 → `fsync` → `rename` 到正式位置 → `fsync` 目录。blob 同样先写临时文件，校验长度与 sha256 后原子移入分片目录；已存在时直接返回成功，不重复落盘。
 
-提交先写 `tmp/` 下的临时文件，再原子改名到 `namespaces/<ns>/`，两次都做 `fsync`；崩溃留下的临时文件由垃圾回收清理。
+`head` 由车道目录内的最大 `seq` 推导，没有独立的引用文件；崩溃可能留下 `seq > head` 的孤儿快照，下次提交写到同一 `seq` 时覆盖它。
 
-无法解析的快照文件会被列表跳过并记录警告；如果损坏的是 seq 最大的那个，`latest` 与 `metadata` 返回 500 而不是回退到旧版本，避免客户端把旧状态当成最新。提交仍可继续，新版本会覆盖同 seq 的损坏文件。
+## 5. 元数据
 
-`path` 按 UTF-8 字节序比较。写入前校验：非空、相对路径、以 `/` 分隔、无 `.`/`..`/空段、无反斜杠、长度 ≤ 1024、非控制字符。
+`meta.db` 只存两张表，SQL 全部集中在 `db/db.go`：
 
-## 5. 租约与提交
+```sql
+CREATE TABLE device (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id TEXT NOT NULL UNIQUE,
+  pubkey TEXT NOT NULL
+);
+CREATE TABLE tag (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  namespace TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  tag TEXT NOT NULL,
+  UNIQUE (namespace, device_id, tag),
+  UNIQUE (namespace, device_id, seq)
+);
+```
 
-租约只保护提交，不保护 blob 上传。blob 是内容寻址且幂等的，允许任意客户端并发写入；两个客户端上传同一内容最终落在同一个文件。
+DSN 为 WAL + `synchronous(FULL)` + `busy_timeout(5000)`，连接数固定为 1；进程内互斥锁串行化写入。服务端按单实例部署，不做跨进程协调。
 
-租约保存于内存，按 namespace 建立索引，进程重启后全部失效。
+标签写入先删掉该快照原有的标签，再用 `ON CONFLICT(namespace, device_id, tag) DO UPDATE SET seq = excluded.seq` 插入：同名标签从旧快照移走后，旧快照不再有标签。标签名不合法返回 `422 TAG_INVALID`，删除不存在的标签返回 `404 TAG_NOT_FOUND`。
 
-生命周期：
+提交判定顺序：
 
-1. 客户端 `POST /v1/lease`。本 namespace 已有未过期租约时返回 423，这就是占用信号。
-2. 租约 TTL 由 `LEASE_TTL` 配置，默认 60 秒，覆盖一次提交的传输与写入。客户端在长传输中可以调用 heartbeat 续期，每次续到当前时间 + TTL。
-3. 客户端上传所需 blob（与租约无关）。
-4. 客户端 `POST /v1/snapshots`，携带 `leaseId`。服务端校验后写入快照文件，成功后删除租约；`parent` 不匹配返回 409 时同样删除租约，客户端重新拉取后可以直接重试。
-5. 客户端异常退出时，租约在 TTL 后自然失效；也可主动 `DELETE /v1/lease/{id}` 提前释放。
+1. 解析 JSON（`400 BAD_REQUEST`），校验 manifest 结构、路径与 sha256（`422 MANIFEST_INVALID`）；
+2. 验签（`401`）；
+3. 绑定 `deviceId`：未绑定则写入当前公钥，已绑定且不同则 `403 DEVICE_OWNED`；
+4. 空车道忽略 `parent`，按 `0` 处理；车道已有内容时 `parent` 必须等于 `head`，否则 `412 REF_MOVED` 并返回 `head`；请求体 `force` 为真时跳过这项检查，一律以 `head` 为父；
+5. `nonce` 大于该车道已记录的值，否则 `409 NONCE_REPLAY`；
+6. 每个 `sha256` 的 blob 存在且大小一致，否则 `422 BLOB_MISSING` / `422 BLOB_MISMATCH`；
+7. 与 `head` 内容相同时不新增快照，仍推进 nonce，返回 `200` 与当前 `seq`；
+8. 否则写快照、推进 nonce，并按 `RETAIN_PER_DEVICE` 裁剪。
 
-提交时的检查，全部失败即拒绝：
+裁剪失败不影响提交本身：多余的旧快照不影响正确性，回收会处理不再被引用的 blob。
 
-|检查|失败码|
-|---|---|
-|租约存在、属于本 namespace、未过期|423|
-|`parent` 等于当前 head 的 `seq`（首次推送为 null）|409|
-|manifest 中每个 `hash` 对应的 blob 都存在且大小一致|422|
-|manifest 与 head 不同|不报错，返回 head 原样|
+服务端按 `api → app → core / db` 单向依赖分层：`api` 只做 HTTP 与路由，`app` 是用例层，`core` 放协议错误、签名消息与快照元数据等纯逻辑，`db` 是唯一出现 SQL 的包，`httpx` 负责 JSON 与客户端地址，`i18n` 提供按语言的文案；`internal/testenv` 提供测试用的临时实例。
 
-规范化后的 manifest 与 head 相同时不创建新快照，直接返回当前 head，避免客户端无意义重推刷掉版本历史。
+## 6. 数据面 API
 
-## 6. HTTP API
+全部路径在 `/api/v2/{namespace}/{deviceId}` 下，全部要求签名；错误体为 `{"code":"<code>","detail":"<text>"}`，`detail` 按请求的 `Accept-Language` 渲染，响应带 `Content-Language` 与 `Vary: Accept-Language`。
 
-`/v1` 下的接口要求 `Authorization: Bearer <token>`。`GET` 与 `HEAD` 接口对 `r` 和 `rw` 都可用，其余接口要求 `rw`。错误响应为 `{"code":"<code>","detail":"<text>"}`。
-
-监听端口上的 `/livez`、`/readyz` 不要求 namespace token，供编排系统探测；`/admin` 与 `/admin/api/*` 使用面板会话，与 namespace token 无关，见第 9 节。唯一例外是 `/admin/api/gc`：回收是全局操作，只认 `GC_TOKEN`。
-
-请求体与响应体的字段统一使用 camelCase。
-
-用户可见文案支持简体中文与英文。错误码保持英文，`message` 按 `Accept-Language` 本地化；响应头带 `Content-Language` 与 `Vary: Accept-Language`。服务端只维护 `error.*` 文案，界面文案全部由前端词典提供，键缺失时原样显示键名。
-
-### 租约
-
-|方法|路径|说明|
+| 方法 | 路径 | 说明 |
 |---|---|---|
-|POST|`/v1/lease`|201 `{leaseId, expiresAt}`；已占用 423|
-|POST|`/v1/lease/{id}/heartbeat`|200 `{expiresAt}`|
-|DELETE|`/v1/lease/{id}`|204|
+| `GET` | `/api/v2/{namespace}/{deviceId}` | 车道状态 |
+| `POST` | `.../snapshots` | 提交快照 |
+| `GET` | `.../snapshots` | 列表，`?limit=` 默认 20，最大 200 |
+| `GET` | `.../snapshots/latest` | 最新快照 |
+| `GET` | `.../snapshots/{seq}` | 指定快照 |
+| `PUT` | `.../blobs/{sha256}` | 上传，body 为原始字节 |
+| `HEAD` | `.../blobs/{sha256}` | 存在 204，否则 404 |
+| `GET` | `.../blobs/{sha256}` | 下载 |
 
-### blob
+路径段不合法返回 `422 LANE_INVALID`。blob 全局一份，路径中的车道只用于签名与准入判断。
 
-|方法|路径|说明|
-|---|---|---|
-|PUT|`/v1/blobs/{hash}`|body 为原始字节；204；内容哈希不符 422|
-|HEAD|`/v1/blobs/{hash}`|已存在 204，不存在 404|
-|GET|`/v1/blobs/{hash}`|200 二进制，带 `Content-Length`；不存在 404|
-
-请求体按流式处理，不缓冲到内存。`Content-Length` 必须与实际字节数一致，单文件上限默认 256 MiB，超限返回 413。blob 已存在时直接返回 204，不重复落盘。
-
-`GET /v1/blobs` 不支持 Range，客户端整文件下载。
-
-### 快照
-
-|方法|路径|说明|
-|---|---|---|
-|POST|`/v1/snapshots`|body `{leaseId, parent, manifest}`；201 `{seq}`|
-|GET|`/v1/snapshots/latest`|200 完整快照|
-|GET|`/v1/snapshots/{seq}`|200 完整快照|
-|GET|`/v1/snapshots?limit=10`|200 快照元数据列表，不含 manifest|
-
-回滚不需要专用接口：取历史快照的 manifest，以当前 head 为 `parent` 重新提交即可产生一个新快照。
-
-提交请求体上限 64 MiB，超限返回 413；这是传输上限，与 manifest 的 10 万条目上限相互独立。
-
-### 元信息
-
-|方法|路径|说明|
-|---|---|---|
-|GET|`/v1/metadata`|200 当前 token 所属 namespace、权限模式与最近 5 条快照摘要|
+车道状态：
 
 ```json
-{
-  "namespace": "default",
-  "mode": "rw",
-  "snapshots": [
-    {"seq": 21, "createdAt": 1762870000, "totalBytes": 812345}
-  ]
-}
+{"namespace":"notes","deviceId":"laptop-a1b2","head":12,"lane":"notes/laptop-a1b2","tags":{"daily":3}}
 ```
 
-客户端启动时可先调用它确认 namespace 与权限，不必先探测 blob 或快照。快照列表按 `seq` 倒序，最多 5 条，不含 manifest。
+未绑定设备返回 `404 LANE_UNKNOWN`；已绑定但尚无快照时返回同一结构、`head` 为 `0`。
 
-面板接口里的 namespace `createdAt` 是现存最老快照的时间，`updatedAt` 是最近一次快照的时间；裁剪会让 `createdAt` 前移，这两项只用于展示。
-
-完整快照响应：
+提交请求体与响应：
 
 ```json
-{
-  "seq": 17,
-  "createdAt": 1762870000,
-  "totalBytes": 812345,
-  "manifest": {
-    "files": [
-      {"path": "notes/todo.md", "hash": "<hex64>", "size": 123, "mode": 420, "mtime": 1794419423123}
-    ]
-  }
-}
+{"nonce":1765000000123,"parent":11,"files":[{"path":"notes/todo.md","sha256":"<hex64>","size":123,"mode":420,"mtime":1794419423123}]}
 ```
 
-状态码：
+```json
+{"seq":12,"createdAt":1762870000,"parent":11}
+```
 
-|码|含义|
-|---|---|
-|401|token 缺失或无效|
-|403|token 权限不足|
-|404|资源不存在|
-|409|`parent` 与 head 不匹配；回收遇到损坏快照|
-|422|请求体不合法、manifest 引用缺失 blob、blob 校验失败|
-|423|namespace 已有活跃租约|
-|503|并发配额排队超时|
+新增快照返回 `201`；内容与 `head` 相同返回 `200`，`seq` 为当前 head。`parent` 是本次实际生效的父序号：空车道恒为 `0`，即便请求里带了旧值，因此换 `deviceId` 或 `namespace` 后可以直接 `up`。请求体带 `"force":true` 时，非空车道也忽略请求里的 `parent`，按当前 `head` 追加，响应中的 `parent` 即该 `head`。`mode` 可省略，默认 `420`；`mtime` 可省略，默认 `0`。车道非空且 `parent` 不匹配返回 `412 REF_MOVED`，响应体额外带 `{"head":<当前 head>}`，客户端据此重新对齐。
 
-### 运维
+快照响应：
 
-|方法|路径|说明|
+```json
+{"seq":12,"createdAt":1762870000,"parent":11,"totalBytes":812345,"files":[{"path":"notes/todo.md","sha256":"<hex64>","size":123,"mode":420,"mtime":1794419423123}]}
+```
+
+列表响应不含 `files`，只给 `seq`、`createdAt`、`parent`、`nonce`、`totalBytes`、`fileCount`。
+
+路径校验：非空、相对、以 `/` 分隔、无 `.`/`..`/空段、无反斜杠、长度 ≤ 1024、非控制字符；重复 `path` 直接 `422 MANIFEST_INVALID`。每个具体路径都有同路径的无方法兜底，方法不匹配返回 `405` 与 `Allow`，不会落到站点兜底。
+
+## 7. 管理面 API
+
+管理面用口令登录换会话 cookie，`Authorization: Bearer <session>` 同样接受，便于脚本。口令只以 Argon2id 摘要存在于内存。`ADMIN_HOST` 与 `ADMIN_PORT` 同时设置时，管理面与面板监听独立地址；否则与数据面共用端口。
+
+| 方法 | 路径 | 说明 |
 |---|---|---|
-|GET|`/livez`|进程存活即 200，不记录访问日志|
-|GET|`/readyz`|数据目录权限正确且可读写返回 200，否则 503；要求 `?token=` 等于 `READYZ_TOKEN`|
-|POST|`/api/auth`|body `{token}`；成功 200 并下发 30 天会话 cookie，失败 401；并发上限取 `MAX_AUTH_CONCURRENCY`，排队超过 10 秒返回 503|
-|GET|`/auth`|单页应用的登录视图，不需要会话|
-|GET|`/admin`|只读浏览页面，需要会话，未登录跳转 `/auth`|
-|GET|`/admin/api/*`|页面使用的只读接口，需要会话|
-|POST|`/admin/api/gc`|用 `GC_TOKEN` 触发一次回收；200 `{removed, durationMs}`，回收进行中 423，`GC_TOKEN` 为空时该路径不存在|
+| `POST` | `/api/admin/login` | `{password}` → 204 + cookie |
+| `POST` | `/api/admin/logout` | 204 |
+| `GET` | `/api/admin/session` | `{authenticated:bool}` |
+| `GET` | `/api/admin/overview` | 汇总 |
+| `GET` | `/api/admin/devices` | 设备绑定列表 |
+| `GET` | `/api/admin/lanes` | 车道列表 |
+| `GET` | `/api/admin/lanes/{namespace}/{deviceId}` | 详情与最近 10 条快照 |
+| `GET` | `.../snapshots` | 快照列表，`?limit=` 默认 50，最大 500 |
+| `GET` | `.../snapshots/{seq}` | 完整快照 |
+| `POST` | `.../tags` | `{name,seq}`，204 |
+| `DELETE` | `.../tags/{name}` | 204 |
+| `GET` | `/api/admin/blobs` | `?offset=&limit=` |
+| `POST` | `/api/admin/gc` | 触发回收，`{removed,durationMs}` |
 
-## 7. 版本保留
+`overview`：
 
-每个 namespace 保留最近的 10 个快照。裁剪在提交时完成。
+```json
+{"devices":5,"lanes":5,"snapshots":8,"blobs":95,"blobBytes":51611836,"activeGc":false}
+```
 
-## 8. 垃圾回收
+设备条目：
 
-服务按 `GC_INTERVAL` 定时回收（默认 86400 秒，0 表示不自动回收），启动后先跑一次。也可以用 `POST /admin/api/gc` 手动触发；回收正在进行时再触发返回 423。处理两类对象：不再被任何存活快照引用的 blob，以及未完成的临时写入。
+```json
+{"deviceId":"laptop-a1b2","pubkey":"<base64>","lanes":2}
+```
 
-候选来自 `blobs/` 目录中的文件，与各 namespace 存活快照的 manifest 汇总出的引用集合求差。清理持写锁，元数据请求持读锁：清理期间租约、快照列表、元信息与面板列表接口排队等待，通常只有毫秒级，因为需要持锁的都是毫秒级操作。blob 传输、快照内容读取、提交请求体与登录不参与暂停：它们耗时长且节奏由客户端决定，已打开的文件 unlink 后仍可读完。
+车道条目：
 
-提交在 `Commit` 内持同一把写锁，因此提交与清理天然互斥。定时回收与 `POST /admin/api/gc` 只尝试获取写锁而不等待：已有请求持有读锁时跳过本轮，接口返回 423 `GC_RUNNING`，定时任务记一条 WARN；`gc` 子命令则阻塞等待，用于停服维护。
+```json
+{"namespace":"notes","deviceId":"laptop-a1b2","ref":"notes/laptop-a1b2","pubkey":"<base64>","head":12,"snapshots":12,"bytes":812345,"tags":{"daily":3},"createdAt":1762870000,"updatedAt":1762870000}
+```
 
-提交与清理通过 `DATA_DIR/.lock` 的 `flock` 互斥：提交持共享锁，覆盖 blob 校验与快照落盘，所以校验通过的 blob 不会被回收删掉；清理持独占锁，进程内的定时回收与 `gc` 子命令都一样。`gc` 子命令用于停服维护。
+`createdAt` 是首条快照的时间，`updatedAt` 是 head 的时间，空车道两者均为 `0`。
 
-任何快照文件无法解析时回收直接失败，不删除任何 blob：读不出引用的快照不能被当成“没人引用”。此时 `POST /admin/api/gc` 返回 409 `DAMAGED_SNAPSHOT`，`detail` 里带上损坏文件的路径，`gc` 子命令以退出码 1 结束。数据目录里存在 `sync.db`（旧布局或 Python 原型）时同样拒绝运行，避免删掉对侧仍在引用的 blob。
+blob 列表：`{"blobs":[{"sha256":"...","size":123}],"total":120,"offset":0,"limit":100}`。
 
-临时写入超过保留时间后直接丢弃。
+## 8. 前端
 
-## 9. 认证
+Vue 3 + TypeScript + Vite，源码在 `frontend/`，构建产物 `frontend/dist` 由根目录 `web.go` 的 `//go:embed all:frontend/dist` 嵌入二进制。组件样式使用 `scoped css`，只有跨组件的基础样式留在全局 `styles.css`。
 
-- token 只存在于内存，服务端启动时从配置文件加载。
-- 客户端在 `Authorization: Bearer` 中携带明文 token。
-- 服务端计算 `sha256(token)` 后在内存映射中查找所属 namespace 与权限，找不到即 401，权限不足即 403。
-- 日志与错误信息中不出现明文 token。访问日志不记录 `Authorization` 头。
-- 同一 namespace 可配置多个 token，用于设备轮换与撤销；增删 token 需要重启服务。
-- 应用层不做全局限流，由前置反向代理负责；登录有独立的并发配额，见下。
+前端工具链：Node 26.15.0、pnpm 12.28.0。ESLint 只查正确性（`pnpm lint`，配置见 `eslint.config.js`），排版交给 Prettier（`pnpm format` 写入、`pnpm format:check` 检查，`i18n/` 与产物目录不参与）；类型检查为 `pnpm typecheck`。
 
-面板与会话：
+| 路径 | 内容 |
+|---|---|
+| `/login` | 口令登录 |
+| `/` | 概览：命名空间与设备统计 |
+| `/n/{namespace}` | 该命名空间下的设备 |
+| `/n/{namespace}/d/{deviceId}` | 快照时间线、行内标签 |
+| `/system` | 设备表、存储统计与回收 |
+| `/system/blobs` | blob 列表与分页 |
 
-- `AUTH_TOKEN` 是面板访问口令，启动时用 Argon2id（m=19456, t=2, p=1）折叠成 PHC 字符串，运行期只保留哈希。
-- 登录并发上限由 `MAX_AUTH_CONCURRENCY` 控制（默认 32），与 `/v1` 的配额互相独立；Argon2 计算另有 4 路并发上限，每次约占 19 MiB 内存。恒定耗时 1 秒的等待在释放配额之后进行，登录失败不会拖住其他请求。
-- 登录成功签发无状态会话：`<base64url(exp|nonce)>.<base64url(HMAC-SHA256(key, "v1|" + payload))>`，`key` 为 `SESSION_SIGNING_KEY`，有效期 30 天。
-- 会话以 `session` cookie（HttpOnly、SameSite=Lax）下发，同时接受 `Authorization: Bearer <会话>`，便于脚本调用。
-- 校验先验签名再验过期；登录成功与失败（含口令为空）都至少耗时 1 秒，避免用响应时间区分口令。请求体无法解析时直接返回 400，不进入等待也不记登录日志——此时没有口令可验证，等待与日志都没有意义。
-- 会话是无状态的，无法单个吊销；轮换 `SESSION_SIGNING_KEY` 会让所有会话失效。
+标签在快照行内操作：时间后显示标签 chip（`×` 删除，点击名字可改），无标签时显示 `+ 标签`；输入名称回车即把该标签指向这一行，设置后原地显示。
 
-回收接口：
+前端不持有设备私钥，所有写操作走管理面接口。界面文案取自 `frontend/i18n/zh-cn.lang` 与 `en-us.lang`，语言按 `navigator.languages` 选择，请求随带同语言的 `Accept-Language`；服务端只回渲染好的 `detail`，前端不重复维护错误文案。
 
-- 回收跨所有 namespace，任何 namespace token 都无权触发，因此单独配置 `GC_TOKEN`。
-- `GC_TOKEN` 是随机串，启动时折叠成 `sha256` 摘要，运行期只保留摘要，请求时按常量时间比较。
-- 留空表示不开放这个接口，路径不注册；面板会话同样不能调用它。
+## 9. 客户端
+
+Rust 实现，二进制 `syncc`，`up` 与 `down` 显式区分方向，不做自动同步。所有命令只输出 JSON。
+
+```
+syncc [OPTIONS] <COMMAND>
+
+OPTIONS:
+  --remote <URL>          覆盖配置中的 remote.url
+  --config <PATH>         缺省 ~/.config/syncc/config.toml
+  --device-key <PATH>     缺省与配置同目录的 device.key
+  --sync-config <PATH>    独立同步清单（paths 必须是绝对路径）
+  --pretty                缩进输出 JSON
+
+  init [--namespace NAME] [--deviceId ID]                  生成配置与私钥，输出身份
+  up <dir> [--force] [--namespace NAME] [--deviceId ID]    上传目录内容并提交快照
+  down <dir> [--seq N] [--namespace NAME] [--deviceId ID]  下载快照并让目录内容与之一致
+  report [dir] [--namespace NAME] [--deviceId ID]          输出配置、私钥、清单、锁与连通性检查
+```
+
+输出契约：
+
+| 命令 | 字段 |
+|---|---|
+| `init`，或首次 `up`/`down` | `created`、`identity{config,key,namespace,deviceId,pubkey,fingerprint}` |
+| `up` | `dir`、`manifest`、`namespace`、`deviceId`、`scanned`、`uploaded`、`reused`、`changed`、`head`、`parent`、`createdAt`、`skipped[]` |
+| `down` | `dir`、`manifest`、`strategy`、`snapshot{seq,parent,createdAt,totalBytes}`、`reused`、`downloaded`、`written`、`skipped[]` |
+| `report` | `warnings`、`checks[{id,status,detail}]`、`config`、`key`、`manifest`、`lane` |
+
+`skipped` 是扫描阶段跳过的条目，每项 `{path,reason}`。错误写 stderr，结构为 `{"ok":false,"command":...,"error":{"kind","message","exitCode"}}`，冲突时额外带 `head`。退出码：`0` 成功，`2` 用法/配置，`3` 网络，`4` 认证，`5` 冲突（`409`/`412`），`6` 本地 IO。
+
+配置 `~/.config/syncc/config.toml`（TOML）：
+
+```toml
+[remote]
+url = "https://sync.example.com"
+
+[identify]
+namespace = "notes"
+device_id = "laptop-a1b2"
+```
+
+私钥单独存放为 `device.key`（0600）：32 字节种子的 base64。公钥不写入配置，需要时由私钥推导。
+
+首次 `up`/`down` 时若配置与私钥都不存在，会生成二者（namespace 缺省 `default`，deviceId 自动生成），以 JSON 输出身份后正常退出；只存在其中一个时直接报错。`down` 首次运行不下载，源车道参数也不参与身份生成。
+
+车道由 `namespace` 与 `device_id` 确定；首次成功提交时服务端把它绑定到该公钥。`namespace` 依次取 `--namespace`、同步清单中的 `namespace`、配置中的 `[identify] namespace`。
+
+`down` 的 `--namespace` 与 `--deviceId` 指定读取源车道，缺省为自身；签名仍使用本设备的私钥。`up --force` 跳过 `parent` 校验，由服务端按目标车道当前 `head` 追加，因此可以把别处的快照拉下来再推回自己的车道。
+
+同步清单有两种位置：
+
+| 位置 | `paths` 语义 |
+|---|---|
+| `<dir>/.sync/sync.toml` | 相对 `<dir>` |
+| `--sync-config <file>` | 绝对路径，且必须位于 `<dir>` 内 |
+
+两者都没有时同步整个目录。
+
+```toml
+namespace = "notes"
+paths = ["notes"]
+exclude = ["**/*.tmp"]
+strategy = "full"
+```
+
+| 字段 | 说明 |
+|---|---|
+| `namespace` | 覆盖配置中的 `[identify] namespace`；`--namespace` 优先级更高 |
+| `paths` | 同步范围；缺省为整个目录 |
+| `exclude` | 相对 `<dir>` 的 glob；`.sync/` 无条件排除 |
+| `strategy` | `update`（缺省）只用 staging 覆盖，`full` 先清空范围内旧内容再部署 |
+
+目录布局：
+
+```
+<dir>/
+  .sync/
+    sync.toml
+    state.json
+    sync.lock
+    staging/
+```
+
+`sync.lock` 用 `flock` 独占，同目录的并发实例直接失败。`staging/` 是本次操作的临时副本，成功或失败都会清理。
+
+`up`：
+
+1. 取独占锁，解析清单并扫描，sha256 在复制进 `staging/` 时计算；
+2. 对缺失的 blob 先 `HEAD` 再 `PUT`，已记录在 state 中的 sha256 直接跳过；
+3. `nonce = max(now_ms, state.nonce + 1)`，以 `parent = state.seq` 提交；`--force` 时服务端忽略该值；
+4. `201`/`200` 后写 `state.json`；`412` 输出冲突 JSON 并提示先 `down` 或加 `--force`，不自动重试。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as syncc
+    participant L as 本地目录
+    participant S as 服务端
+
+    C->>L: 取锁、解析清单、扫描
+    C->>L: 复制进 staging/ 并计算 sha256
+    loop 每个不在 state 中的 sha256
+        C->>S: HEAD .../blobs/{sha256}
+        S-->>C: 204 已存在 / 404 缺失
+        opt 404
+            C->>S: PUT .../blobs/{sha256}
+            S-->>C: 204
+        end
+    end
+    Note over C,S: 请求体 {nonce, parent=state.seq, force, files}
+    C->>S: POST .../snapshots
+    alt 412 REF_MOVED
+        S-->>C: {head}
+        Note over C: stderr 输出冲突，退出码 5，不写 state
+    else 200 内容未变
+        S-->>C: {seq=head, parent=head}
+        C->>L: 写 state.json
+    else 201 追加
+        S-->>C: {seq=head+1, parent=head}
+        C->>L: 写 state.json
+    end
+    Note over C: stdout 输出结果 JSON
+```
+
+`down`：
+
+1. 取独占锁，扫描 `/proc/*/fd`，目录内（`.sync/` 除外）有文件被其它进程打开时拒绝执行；
+2. 从源车道（`--namespace`/`--deviceId`，缺省自身）取最新（或 `--seq`）快照，只保留清单范围内的条目；
+3. 与目标 sha256 相同的本地文件硬链接进 `staging/`，其余按需下载 blob 并校验；
+4. 按策略部署：`update`（缺省）直接覆盖，`full` 先清空清单范围内的旧内容；两者都不动范围外的路径；
+5. 更新 `state.json` 的 `seq` 与文件表；空车道把两者复位为零。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as syncc
+    participant L as 本地目录
+    participant S as 服务端
+
+    C->>L: 取 sync.lock，检查目录内文件未被其它进程占用
+    C->>S: GET .../snapshots/latest（或 /{seq}）
+    alt 空车道 404 SNAPSHOT_NOT_FOUND
+        S-->>C: 404
+        C->>L: state.seq = 0，清空文件表
+        Note over C: stdout 输出 snapshot: null
+    else 有快照
+        S-->>C: {seq, parent, createdAt, files}
+        C->>L: 按清单过滤目标，扫描当前目录
+        C->>L: 相同 sha256 硬链接进 staging/
+        loop 其余目标文件
+            C->>S: GET .../blobs/{sha256}
+            S-->>C: 200 原始字节
+            C->>L: 写入 staging/，设置 mode 与 mtime
+        end
+        Note over C,L: update 直接部署，full 先清空范围内旧内容
+        C->>L: staging/ 移入目录，写 state.json {seq, files}
+        Note over C: stdout 输出结果 JSON
+    end
+```
+
+本地状态 `<dir>/.sync/state.json`：
+
+```json
+{"seq":12,"nonce":1765000000123,"files":{"notes/todo.md":{"sha256":"...","size":123,"mtime":1794419423123,"mode":420}}}
+```
+
+状态只记录「这个目录上次同步到哪里」，不记录身份：车道由配置与清单决定，换 `deviceId` 或 `namespace` 就是换一条车道。目标车道为空时 `up` 直接忽略旧 `seq` 推送，响应里 `parent` 为 `0`；目标车道已有内容时旧 `seq` 与 `head` 不符会得到 `412`，需要先 `down` 或改用 `up --force`。空车道 `down` 仍会把 `seq` 与文件表复位。
 
 ## 10. 配置
 
-监听地址与数据目录通过环境变量提供，namespace 与 token 通过配置文件提供。
+环境变量：
 
-|变量|默认值|说明|
+| 变量 | 默认值 | 说明 |
 |---|---|---|
-|TZ|Asia/Shanghai|时区，必须是合法时区名，否则拒绝启动|
-|HOST|0.0.0.0|监听地址|
-|PORT|8080|监听端口|
-|DATA_DIR|/data|数据目录|
-|CONFIG_FILE|${DATA_DIR}/config.yaml|配置文件路径|
-|ADMIN_HOST|空|面板监听地址；与 `ADMIN_PORT` 同时配置才启用独立监听，必须是 IP|
-|ADMIN_PORT|0|面板监听端口；与 `ADMIN_HOST` 成对出现，且不能与 `PORT` 相同|
-|READYZ_TOKEN|无默认值|`/readyz` 要求的 `?token=`，16-64 位字母、数字、下划线；不配置拒绝启动|
-|AUTH_TOKEN|无默认值|面板访问口令，16-64 位字母、数字、下划线；不配置拒绝启动|
-|SESSION_SIGNING_KEY|空|会话签名密钥，32-64 位字母、数字、下划线；留空时每次启动随机生成，重启会让已有会话失效|
-|TRUSTED_PROXIES|127.0.0.1/32,::1/128|逗号分隔的 CIDR；只有直连对端落在其中才采信 `X-Forwarded-For` 与 `X-Real-IP`|
-|MAX_AUTH_CONCURRENCY|32|`/api/auth` 的并发上限|
-|MAX_API_CONCURRENCY|128|`/v1` 与 `/admin/api` 的并发上限|
-|MAX_STATIC_CONCURRENCY|64|页面与静态资源的并发上限|
-|LEASE_TTL|60|租约有效期，单位秒，1-86400|
-|GC_INTERVAL|86400|自动回收间隔，单位秒，0-604800；0 表示不自动回收，只响应 `POST /admin/api/gc`，该接口在 `GC_TOKEN` 为空时不注册|
-|GC_TOKEN|空|非空时开放 `POST /admin/api/gc`，16-128 位字母、数字、下划线|
+| `TZ` | 空（沿用运行环境） | 非空时必须是合法时区名；只校验，不改 `time.Local` |
+| `HOST` | `0.0.0.0` | 数据面监听地址 |
+| `PORT` | `8080` | 数据面监听端口 |
+| `DATA_DIR` | `/data` | 数据目录 |
+| `ADMIN_HOST` | 空 | 管理面地址，与 `ADMIN_PORT` 成对出现 |
+| `ADMIN_PORT` | `0` | 管理面端口，不能与 `PORT` 相同 |
+| `ADMIN_PASSWORD` | 无默认值 | 管理面口令，16-64 位，只允许字母、数字与下划线 |
+| `SESSION_SIGNING_KEY` | 空 | 会话签名密钥，留空则每次启动随机 |
+| `READYZ_TOKEN` | 无默认值 | `/readyz` 的 `?token=` |
+| `MAX_API_CONCURRENCY` | `128` | 数据面并发上限 |
+| `MAX_AUTH_CONCURRENCY` | `32` | 登录并发上限 |
+| `MAX_STATIC_CONCURRENCY` | `64` | 页面并发上限 |
+| `MAX_BLOB_BYTES` | `268435456` | 单文件上限 |
+| `RETAIN_PER_DEVICE` | `0` | 每条车道保留的快照数，0 表示全部保留 |
+| `GC_INTERVAL` | `86400` | 自动回收间隔（秒），0 表示不自动 |
+| `TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | 采信转发头的直连 CIDR |
 
-面板默认与 `/v1` 共用监听。同时配置 `ADMIN_HOST` 与 `ADMIN_PORT` 时，页面、`/api/auth` 与 `/admin/api` 改到这组地址单独监听，主监听只保留 `/livez`、`/readyz` 与 `/v1`，其余路径一律 404。两者必须成对配置，只配一个会拒绝启动；`ADMIN_HOST` 不是 IP 字面量、或 `ADMIN_PORT` 与 `PORT` 相同时同样拒绝启动——同一端口上的两个监听必然冲突，与地址是否字面相同无关。
+`/livez` 不设并发闸；`/readyz` 使用独立闸（4），并写入再删除 `__probe` 表验证数据目录可写，失败细节只进日志。访问日志为 JSON 写到 stdout，每行含 `client_ip`；只有对端落在 `TRUSTED_PROXIES` 内才采信 `X-Forwarded-For`，从右往左取第一个不可信地址。登录的 Argon2id 并发上限为 4，单次验证补足到 1 秒加 0–200 毫秒。
 
-两个监听属于不同 origin：会话 cookie 不带 `Domain`，面板会话只在面板监听上有效，主监听的 `/v1` 只认 namespace token。
+## 11. 回收与保留
 
-配置文件为 YAML：
+`RETAIN_PER_DEVICE` 大于 0 时，提交后裁掉该车道最旧的多余快照；标签指向的快照不裁。默认不裁剪。
 
-```yaml
-namespaces:
-  - name: "default"
-    tokens:
-      - "REPLACE_WITH_RANDOM_TOKEN1:rw"
-      - "REPLACE_WITH_RANDOM_TOKEN2:r"
-```
+垃圾回收清理两类对象：不被任何存活快照引用的 blob，以及 `tmp/` 中超过 1 小时的临时文件。候选来自 `blobs/` 目录，与各车道存活快照的引用集合求差。回收正在进行时再次触发返回 `423 GC_RUNNING`。
 
-- `tokens` 每项为 `<token>:<权限>`，权限取 `r` 或 `rw`，作用于整个 namespace。
-- token 主体为 16-128 位字母、数字或下划线，与面板口令同一套字符集。
-- namespace 名称为 1-63 位字母、数字或横线；它会成为数据目录下的子目录名，不含其他字符。
-- namespace 名称在启动时对应数据目录下的一个子目录，不存在则创建。
-- 加载后只保留 token 的哈希与权限，明文不落盘。
-- 配置文件包含明文 token，应限制为 0600 权限。
-- 启动时校验格式，不合法直接拒绝启动；修改配置后需要重启服务。
+任何快照文件无法解析时回收整体失败并返回 `409 DAMAGED_SNAPSHOT`，不删除任何 blob。
 
-## 11. 客户端约定
+## 12. 错误码
 
-服务端不强制以下行为，但客户端脚本按此实现。
+`detail` 是给人看的文案，由 `server/i18n/*.lang` 按 key 提供，`code` 才是稳定标识。文案 key 以 `app.error.` 开头，参数按 `{0}`、`{1}` 填入；未知 key 原样返回，漏翻会直接显示在响应里。
 
-同步根由客户端配置，服务端不解释路径语义，按字符串原样保存和返回。客户端可以只同步其中一部分路径，提交的 manifest 也只包含这部分；这类过滤是客户端行为，使用不同过滤规则的客户端必须各用独立 namespace，否则一方推送会把另一方范围内的路径视为删除。
-
-状态文件 `.sync-center.json`：
-
-```json
-{
-  "snapshot_seq": 17,
-  "files": {"notes/todo.md": {"hash": "...", "size": 123, "mtime": 1794419423123}}
-}
-```
-
-push：
-
-1. 扫描本地，计算每个文件的 sha256 和 mtime（Unix 毫秒）。
-2. 与 state 对比，找出新增和变更的文件。
-3. 对每个新 blob，`HEAD /v1/blobs/{hash}` 确认不存在后 `PUT` 上传。
-4. `POST /v1/lease`。返回 423 时间隔重试几次，或直接退出并提示用户稍后重试。
-5. `POST /v1/snapshots`，`parent` 为 state 中的 `snapshot_seq`，manifest 中每个文件带上 `mtime`。
-6. 成功后更新 state。
-
-manifest 由本地完整扫描生成，因此未出现在 manifest 中的路径即视为删除，服务端不需要额外的删除接口。
-
-pull：
-
-1. `GET /v1/snapshots/latest`。
-2. 对 manifest 中的每个文件，比较本地 mtime 与条目中的 `mtime`：
-   - 本地较大：保留本地版本，不下载；
-   - 否则：下载 blob，覆盖本地，并把本地文件的 mtime 回写为条目中的值。
-   下载先落到根目录下的 `.sync-staging/`，全部成功后再逐个原位替换，中途失败不会留下半套文件。
-3. 本地存在但远端没有的路径默认保留；带 `--delete` 时先移入 `.sync-trash/<snapshot_seq>/` 再删除，保留期由脚本决定。
-4. 更新 state。
-
-冲突处理采用 last-write-wins，以文件 mtime 为准。前提是各设备时钟保持同步，时钟偏差会让较快的设备持续胜出。
-
-脚本单次运行内串行处理，不并发操作同一 namespace。
-
-## 12. 部署
-
-- 单个静态二进制（`CGO_ENABLED=0`），运行时只依赖数据目录。
-- 监听地址与数据目录通过环境变量提供，namespace 与 token 通过配置文件提供。
-- 数据目录包含 `blobs/`、`namespaces/`、`tmp/` 与 `.lock`，必须位于本地文件系统，不能放在 NFS 或网络卷上。启动时会把数据目录权限收紧为 0700，`/readyz` 再核对数据目录为 0700、新建文件为 0600。
-- 监听地址取自 `HOST` 与 `PORT`，对外通过反向代理或 WireGuard 地址暴露。
-- 备份方式为停止写入后复制整个数据目录。
+| 码 | HTTP | 含义 |
+|---|---|---|
+| `BAD_REQUEST` | 400 / 422 | 请求体不是合法 JSON，或查询参数越界 |
+| `SIGNATURE_MISSING` | 401 | 缺少签名相关请求头 |
+| `SIGNATURE_INVALID` | 401 | 签名验证失败 |
+| `PUBKEY_INVALID` | 401 | 公钥不是合法的 ed25519 公钥 |
+| `TIME_SKEW` | 401 | 读请求时间超出窗口 |
+| `READYZ_TOKEN_INVALID` | 401 | `/readyz` 的 token 不对 |
+| `UNAUTHORIZED` | 401 | 管理面未登录或口令不对 |
+| `DEVICE_OWNED` | 403 | 设备已绑定另一把公钥 |
+| `NOT_FOUND` | 404 | 路径不存在 |
+| `LANE_UNKNOWN` | 404 | 设备未绑定或车道不存在 |
+| `SNAPSHOT_NOT_FOUND` | 404 | 快照不存在 |
+| `BLOB_NOT_FOUND` | 404 | blob 不存在 |
+| `TAG_NOT_FOUND` | 404 | 标签不存在 |
+| `METHOD_NOT_ALLOWED` | 405 | 方法不允许 |
+| `NONCE_REPLAY` | 409 | nonce 未推进 |
+| `DAMAGED_SNAPSHOT` | 409 | 快照文件损坏 |
+| `REF_MOVED` | 412 | `parent` 与 head 不符，响应带 `head`；`force` 可跳过 |
+| `TOO_LARGE` | 413 | 超出大小上限 |
+| `LANE_INVALID` | 422 | namespace 或 deviceId 不合规范 |
+| `MANIFEST_INVALID` | 422 | manifest 结构不合法 |
+| `TAG_INVALID` | 422 | 标签名不合法 |
+| `BLOB_MISSING` | 422 | 引用的 blob 不存在 |
+| `BLOB_MISMATCH` | 422 | blob 长度、哈希或摘要格式不符 |
+| `GC_RUNNING` | 423 | 回收正在进行 |
+| `INTERNAL` | 500 | 服务端内部错误 |
+| `BUSY` | 503 | 并发闸门排队超时 |
+| `UNAVAILABLE` | 503 | `/readyz` 探测失败 |
 
 ## 13. 非目标
 
-- 不做 WebDAV 兼容层。
-- 不做服务端冲突合并或三方 diff。
-- 不做多副本、故障转移、水平扩展。
-- 不做端到端加密，传输安全依赖 WireGuard 或 TLS。
-- 不做路径级 ACL，token 权限只有只读与读写两档，作用于整个 namespace。
-- 不做 blob 存储压缩。
-- 不做断点续传；`GET /v1/blobs` 不承诺 Range 支持。
+- 不做跨车道合并、三方 diff 或自动收敛；`up` 与 `down` 的方向由人决定。
+- 不做设备注册表与设备名；`deviceId` 只是公钥占用的名字。
+- 不做多副本与水平扩展；数据目录必须在本地文件系统。
+- 不做端到端加密；传输安全依赖 TLS 或 WireGuard。
+- 不做 blob 压缩、断点续传、Range 请求。
+- 不做路径级 ACL：任何有效公钥都能读任意已存在车道的快照与 blob，写入则受设备绑定约束。
 
 ## 14. 未决
 
-- 单个 namespace 的配额上限，以及超限时的错误码。
+- blob 读取是否额外要求「该设备引用过这个哈希」。当前实现为任意有效公钥可读，哈希本身即能力。
+- `sync.toml` 的 glob 语义（是否支持 `!` 取反、大括号展开）。
+- 同一目录被多台设备交替使用时，`state.json` 只有一份进度，两台设备会互相推进 `seq`；是否按 `deviceId` 分别保存。
+
+## 15. 构建与发版
+
+| 项 | 说明 |
+|---|---|
+| 工具链 | Go 1.27.4、Node 26.15.0、pnpm 12.28.0、Rust（客户端） |
+| 前端 | `frontend/dist` 由 `go:embed` 嵌入二进制，构建前端后再交叉编译 |
+| 四端 | `CGO_ENABLED=0` 纯静态：`.dist/sync-center-server-<os>-<arch>[.exe]`，`os` 取 linux / windows，`arch` 取 amd64 / arm64 |
+| 版本号 | `vYYYY.MM.DD-x` 由 `-X main.version` 注入，启动日志的 `version` 字段可见；本地构建为 `dev` |
+| Windows 差异 | 系统不支持目录 fsync，`syncDir` 在 Windows 上为空操作（`app/syncdir_windows.go`） |
+| CI | push 到 main 只跑测试；tag 或手动运行 Release 构建四端二进制与多架构镜像，并创建 GitHub Release |

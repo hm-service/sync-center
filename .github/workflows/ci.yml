@@ -1,0 +1,96 @@
+name: CI
+
+on:
+    # 日常推送只跑检查，不构建二进制与镜像；发版见 release.yml。
+    push:
+        branches:
+            - main
+        paths-ignore:
+            - "AGENTS.md"
+            - "DESIGN.md"
+            - "LICENSE"
+            - "README.md"
+            - "code-reviews/**"
+            - "sync-center.container"
+            - ".gitignore"
+    workflow_call:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    test-server:
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Go
+              uses: actions/setup-go@v7
+              with:
+                  go-version-file: server/go.mod
+                  cache: true
+                  cache-dependency-path: server/go.sum
+
+            # go:embed 要求编译期 server/frontend/dist 里有可嵌入的文件
+            - name: Stub embedded frontend
+              run: mkdir -p server/frontend/dist && touch server/frontend/dist/STUB
+
+            - name: gofmt
+              working-directory: server
+              run: test -z "$(gofmt -l .)"
+
+            - name: go vet
+              working-directory: server
+              run: go vet ./...
+
+            - name: go test
+              working-directory: server
+              run: go test ./... -count=1
+
+    test-web:
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up pnpm
+             uses: pnpm/action-setup@v6
+             with:
+                  version: 12.28.0
+
+            - name: Set up Node
+              uses: actions/setup-node@v7
+              with:
+                  node-version: 26.15.0
+                  cache: pnpm
+                  cache-dependency-path: server/frontend/pnpm-lock.yaml
+
+            - name: Install
+              run: cd server/frontend && pnpm install --frozen-lockfile
+
+            - name: Type check
+              run: cd server/frontend && pnpm typecheck
+
+            - name: Lint
+              run: cd server/frontend && pnpm lint
+
+            - name: Format check
+              run: cd server/frontend && pnpm format:check
+
+    test-client:
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Rust
+              uses: dtolnay/rust-toolchain@stable
+
+            - name: Build
+              working-directory: client
+              run: cargo build --release --locked

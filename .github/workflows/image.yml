@@ -1,0 +1,86 @@
+name: Image
+
+on:
+    workflow_call:
+        inputs:
+            version:
+                description: "要发布的版本 tag，如 v2026.12.11-1"
+                type: string
+                required: true
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+
+        permissions:
+            contents: read
+            packages: write
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            # 多架构构建时，amd64 runner 上要用 QEMU 跑 arm64 的运行时阶段（apk add）。
+            # 但构建阶段本身在 $BUILDPLATFORM 上跑，不经过模拟。
+            - name: Set up QEMU
+              uses: docker/setup-qemu-action@v4
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v4
+
+            - name: Log in to GitHub Container Registry (GHCR)
+              uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Log in to ACR
+              uses: docker/login-action@v4
+              with:
+                  registry: ${{ secrets.ALIYUN_REGISTRY }}
+                  username: ${{ secrets.ALIYUN_REGISTRY_USER }}
+                  password: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+
+            # 只在发版时调用：镜像 tag 为版本号与 latest，latest 只是便捷指针，部署取版本 tag。
+            - name: Resolve image tags
+              id: tags
+              env:
+                  VERSION: ${{ inputs.version }}
+                  REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+                  NAMESPACE: ${{ secrets.ALIYUN_REGISTRY_NAMESPACE }}
+              run: |
+                  set -euo pipefail
+                  if [[ -z "$REGISTRY" || -z "$NAMESPACE" ]]; then
+                      echo "ALIYUN_REGISTRY / ALIYUN_REGISTRY_NAMESPACE are not set" >&2
+                      exit 1
+                  fi
+                  if [[ -z "$VERSION" ]]; then
+                      echo "version is required" >&2
+                      exit 1
+                  fi
+                  owner="${GITHUB_REPOSITORY_OWNER,,}"
+                  refs=("$VERSION" latest)
+                  {
+                      echo "tags<<TAGS"
+                      for ref in "${refs[@]}"; do
+                          echo "ghcr.io/$owner/sync-center:$ref"
+                          echo "$REGISTRY/$NAMESPACE/sync-center:$ref"
+                      done
+                      echo "TAGS"
+                  } >> "$GITHUB_OUTPUT"
+
+            - name: Build and push
+              uses: docker/build-push-action@v7
+              with:
+                  context: .
+                  file: server/Dockerfile
+                  push: true
+                  provenance: false
+                  platforms: linux/amd64,linux/arm64
+                  tags: ${{ steps.tags.outputs.tags }}
+                  # 版本号嵌进镜像里的二进制，容器启动日志可见
+                  build-args: |
+                      VERSION=${{ inputs.version }}
+                  cache-from: type=gha
+                  cache-to: type=gha,mode=max

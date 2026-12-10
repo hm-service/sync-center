@@ -1,0 +1,157 @@
+name: Release
+
+on:
+    push:
+        tags:
+            - "v*"
+    # 手动发版/补发：填版本号（YYYY.MM.DD-x，x = 当日第 x 次发版）；
+    # 没打 tag 时也用它发版，tag 由 workflow 创建。
+    workflow_dispatch:
+        inputs:
+            version:
+                description: "版本号（YYYY.MM.DD-x，当日第 x 次发版）"
+                required: true
+                type: string
+
+# 发版不可取消：中断会留下半个 release
+concurrency:
+    group: release
+    cancel-in-progress: false
+
+permissions:
+    contents: read
+
+jobs:
+    ci:
+        uses: ./.github/workflows/ci.yml
+        permissions:
+            contents: read
+
+    # 版本号只来自 tag 名或手动输入，不再推算。
+    version:
+        needs: ci
+        runs-on: ubuntu-latest
+
+        permissions:
+            contents: read
+
+        outputs:
+            tag: ${{ steps.resolve.outputs.tag }}
+
+        steps:
+            - name: Resolve version
+              id: resolve
+              env:
+                  INPUT_VERSION: ${{ inputs.version }}
+                  REF_TYPE: ${{ github.ref_type }}
+                  REF_NAME: ${{ github.ref_name }}
+              run: |
+                  set -euo pipefail
+                  raw="$INPUT_VERSION"
+                  if [[ -z "$raw" && "$REF_TYPE" == "tag" ]]; then
+                      raw="${REF_NAME#v}"
+                  fi
+                  if [[ ! "$raw" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{1,4}$ ]]; then
+                      echo "版本号不合规：$raw（需要 YYYY.MM.DD-x）" >&2
+                      exit 1
+                  fi
+                  echo "tag=v$raw" >> "$GITHUB_OUTPUT"
+                  echo "release version: v$raw"
+
+    binaries:
+        needs: [ci, version]
+        runs-on: ubuntu-latest
+
+        permissions:
+            contents: read
+
+        env:
+            VERSION: ${{ needs.version.outputs.tag }}
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Go
+              uses: actions/setup-go@v7
+              with:
+                  go-version-file: server/go.mod
+                  cache: true
+                  cache-dependency-path: server/go.sum
+
+            - name: Set up pnpm
+             uses: pnpm/action-setup@v6
+             with:
+                  version: 12.28.0
+
+            - name: Set up Node
+              uses: actions/setup-node@v7
+              with:
+                  node-version: 26.15.0
+                  cache: pnpm
+                  cache-dependency-path: server/frontend/pnpm-lock.yaml
+
+            - name: Build frontend
+              run: cd server/frontend && pnpm install --frozen-lockfile && pnpm build
+
+            # 2 平台（linux / windows）× 2 架构（amd64 / arm64）：文件名与内嵌版本都用 vYYYY.MM.DD-x
+            - name: Build binaries
+              working-directory: server
+              run: |
+                  mkdir -p ../dist
+                  for os in linux windows; do
+                    for arch in amd64 arm64; do
+                      out="../dist/sync-center-server-$VERSION-$os-$arch"
+                      if [ "$os" = "windows" ]; then
+                        out="$out.exe"
+                      fi
+                      CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+                        go build -ldflags="-w -s -X main.version=$VERSION" -trimpath -o "$out" .
+                    done
+                  done
+
+            - name: Upload binaries
+              uses: actions/upload-artifact@v4
+              with:
+                  name: binaries
+                  path: dist/sync-center-server-*
+                  if-no-files-found: error
+
+    image:
+        needs: [ci, version]
+        uses: ./.github/workflows/image.yml
+        permissions:
+            contents: read
+            packages: write
+        secrets: inherit
+        with:
+            version: ${{ needs.version.outputs.tag }}
+
+    # 二进制与镜像都成功才建 release，保证 tag、资产、镜像同源
+    release:
+        needs: [version, binaries, image]
+        runs-on: ubuntu-latest
+
+        permissions:
+            contents: write
+
+        steps:
+            - name: Download binaries
+              uses: actions/download-artifact@v4
+              with:
+                  name: binaries
+                  path: dist
+
+            - name: Create or update release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ needs.version.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  ls -l dist
+                  if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                    gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+                  else
+                    gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+                      --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+                  fi
