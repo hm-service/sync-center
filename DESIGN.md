@@ -1,6 +1,6 @@
 # sync-center v2 设计
 
-服务端保存按 namespace 组织的只追加车道，以及全局去重的 blob。车道之间彻底独立：一次上传只改变发起车道自己的历史，服务端不做合并、不做收敛。跨车道内容由客户端 `down --namespace/--deviceId` 指定来源、再 `up --force` 推回的方式引入。
+服务端保存按 namespace 组织的只追加车道，以及全局去重的 blob。车道之间彻底独立：一次上传只改变发起车道自己的历史，服务端不做合并、不做收敛。跨车道内容由客户端 `down --namespace/--deviceId` 指定来源、再 `up` 推回的方式引入。
 
 本文件描述当前实现。v1 的旧接口与旧存储不再兼容。
 
@@ -66,7 +66,7 @@ read     = "sync-center/v2/read" \0 namespace \0 deviceId \0 time \0 method \0 p
 
 `namespace` 与 `deviceId` 都参与签名，同一份内容换一条车道提交不会得到相同签名。读请求使用 `X-Syncc-Time`，窗口 ±600 秒，超出返回 `401 TIME_SKEW`；读不需要 nonce，重放同一请求得到相同响应。
 
-写请求的 nonce 在车道内严格递增，否则 `409 NONCE_REPLAY`。服务端只在进程内记录 nonce（`map[string]uint64`），重启后归零；这不放松任何校验：重放旧提交必然因 `parent` 不等于当前 `head` 而得到 `412 REF_MOVED`，内容相同的提交走幂等分支，不产生新快照。
+写请求的 nonce 在车道内严格递增，否则 `409 NONCE_REPLAY`。服务端只在进程内按车道记录 nonce，重启后归零；这不放松任何校验：重放旧提交因 nonce 未推进被拒，内容相同的提交走幂等分支，不产生新快照。
 
 `POST /snapshots` 先解析 JSON 再验签，请求体上限 64 MiB；blob 上传先验签再收流，并用 `Content-Length` 提前拒绝超限请求。
 
@@ -116,7 +116,7 @@ CREATE TABLE tag (
 );
 ```
 
-DSN 为 WAL + `synchronous(FULL)` + `busy_timeout(5000)`，连接数固定为 1；进程内互斥锁串行化写入。服务端按单实例部署，不做跨进程协调。
+DSN 为 WAL + `synchronous(FULL)` + `busy_timeout(5000)`，连接数固定为 1。写入按 `namespace/deviceId` 各持一个容量 1 的信号量：同一车道严格串行，不同车道并行；回收持全局写闸，与全部车道写入互斥。服务端按单实例部署，不做跨进程协调。
 
 标签写入先删掉该快照原有的标签，再用 `ON CONFLICT(namespace, device_id, tag) DO UPDATE SET seq = excluded.seq` 插入：同名标签从旧快照移走后，旧快照不再有标签。标签名不合法返回 `422 TAG_INVALID`，删除不存在的标签返回 `404 TAG_NOT_FOUND`。
 
@@ -125,11 +125,11 @@ DSN 为 WAL + `synchronous(FULL)` + `busy_timeout(5000)`，连接数固定为 1�
 1. 解析 JSON（`400 BAD_REQUEST`），校验 manifest 结构、路径与 sha256（`422 MANIFEST_INVALID`）；
 2. 验签（`401`）；
 3. 绑定 `deviceId`：未绑定则写入当前公钥，已绑定且不同则 `403 DEVICE_OWNED`；
-4. 空车道忽略 `parent`，按 `0` 处理；车道已有内容时 `parent` 必须等于 `head`，否则 `412 REF_MOVED` 并返回 `head`；请求体 `force` 为真时跳过这项检查，一律以 `head` 为父；
-5. `nonce` 大于该车道已记录的值，否则 `409 NONCE_REPLAY`；
-6. 每个 `sha256` 的 blob 存在且大小一致，否则 `422 BLOB_MISSING` / `422 BLOB_MISMATCH`；
+4. `nonce` 大于该车道已记录的值，否则 `409 NONCE_REPLAY`；
+5. 父序号取当前 `head`，空车道为 `0`，客户端不参与判断；
+6. 清单中的 `sha256` 有缺失时，一次返回全部缺失摘要（`422 BLOB_MISSING` 与 `missing` 数组）；存在但大小不符返回 `422 BLOB_MISMATCH`；
 7. 与 `head` 内容相同时不新增快照，仍推进 nonce，返回 `200` 与当前 `seq`；
-8. 否则写快照、推进 nonce，并按 `RETAIN_PER_DEVICE` 裁剪。
+8. 否则以 `head` 为父写快照、推进 nonce，并按 `RETAIN_PER_DEVICE` 裁剪。
 
 裁剪失败不影响提交本身：多余的旧快照不影响正确性，回收会处理不再被引用的 blob。
 
@@ -137,7 +137,7 @@ DSN 为 WAL + `synchronous(FULL)` + `busy_timeout(5000)`，连接数固定为 1�
 
 ## 6. 数据面 API
 
-全部路径在 `/api/v2/{namespace}/{deviceId}` 下，全部要求签名；错误体为 `{"code":"<code>","detail":"<text>"}`，`detail` 按请求的 `Accept-Language` 渲染，响应带 `Content-Language` 与 `Vary: Accept-Language`。
+全部路径在 `/api/v2/{namespace}/{deviceId}` 下，全部要求签名；错误体为 `{"code":"<code>","detail":"<text>"}`，`detail` 按请求的 `Accept-Language` 渲染，响应带 `Content-Language` 与 `Vary: Accept-Language`；`BLOB_MISSING` 额外带 `missing` 数组。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -163,14 +163,14 @@ DSN 为 WAL + `synchronous(FULL)` + `busy_timeout(5000)`，连接数固定为 1�
 提交请求体与响应：
 
 ```json
-{"nonce":1765000000123,"parent":11,"files":[{"path":"notes/todo.md","sha256":"<hex64>","size":123,"mode":420,"mtime":1794419423123}]}
+{"nonce":1765000000123,"files":[{"path":"notes/todo.md","sha256":"<hex64>","size":123,"mode":420,"mtime":1794419423123}]}
 ```
 
 ```json
 {"seq":12,"createdAt":1762870000,"parent":11}
 ```
 
-新增快照返回 `201`；内容与 `head` 相同返回 `200`，`seq` 为当前 head。`parent` 是本次实际生效的父序号：空车道恒为 `0`，即便请求里带了旧值，因此换 `deviceId` 或 `namespace` 后可以直接 `up`。请求体带 `"force":true` 时，非空车道也忽略请求里的 `parent`，按当前 `head` 追加，响应中的 `parent` 即该 `head`。`mode` 可省略，默认 `420`；`mtime` 可省略，默认 `0`。车道非空且 `parent` 不匹配返回 `412 REF_MOVED`，响应体额外带 `{"head":<当前 head>}`，客户端据此重新对齐。
+新增快照返回 `201`；内容与 `head` 相同返回 `200`，`seq` 为当前 head。父序号对客户端透明：服务端总是取当前 `head`，请求体不携带 `parent` 或 `force`，因此没有冲突分支，同一车道的提交由信号量串行。响应里的 `parent` 是本次实际使用的父序号，空车道为 `0`。`mode` 可省略，默认 `420`；`mtime` 可省略，默认 `0`。
 
 快照响应：
 
@@ -258,7 +258,7 @@ OPTIONS:
   --pretty                缩进输出 JSON
 
   init [--namespace NAME] [--deviceId ID]                  生成配置与私钥，输出身份
-  up <dir> [--force] [--namespace NAME] [--deviceId ID]    上传目录内容并提交快照
+  up <dir> [--namespace NAME] [--deviceId ID]    上传目录内容并提交快照
   down <dir> [--seq N] [--namespace NAME] [--deviceId ID]  下载快照并让目录内容与之一致
   report [dir] [--namespace NAME] [--deviceId ID]          输出配置、私钥、清单、锁与连通性检查
 ```
@@ -272,7 +272,7 @@ OPTIONS:
 | `down` | `dir`、`manifest`、`strategy`、`snapshot{seq,parent,createdAt,totalBytes}`、`reused`、`downloaded`、`written`、`skipped[]` |
 | `report` | `warnings`、`checks[{id,status,detail}]`、`config`、`key`、`manifest`、`lane` |
 
-`skipped` 是扫描阶段跳过的条目，每项 `{path,reason}`。错误写 stderr，结构为 `{"ok":false,"command":...,"error":{"kind","message","exitCode"}}`，冲突时额外带 `head`。退出码：`0` 成功，`2` 用法/配置，`3` 网络，`4` 认证，`5` 冲突（`409`/`412`），`6` 本地 IO。
+`skipped` 是扫描阶段跳过的条目，每项 `{path,reason}`。错误写 stderr，结构为 `{"ok":false,"command":...,"error":{"kind","message","exitCode"}}`。退出码：`0` 成功，`2` 用法/配置，`3` 网络，`4` 认证，`5` 冲突（`409`），`6` 本地 IO。
 
 配置 `~/.config/syncc/config.toml`（TOML）：
 
@@ -291,7 +291,7 @@ device_id = "laptop-a1b2"
 
 车道由 `namespace` 与 `device_id` 确定；首次成功提交时服务端把它绑定到该公钥。`namespace` 依次取 `--namespace`、同步清单中的 `namespace`、配置中的 `[identify] namespace`。
 
-`down` 的 `--namespace` 与 `--deviceId` 指定读取源车道，缺省为自身；签名仍使用本设备的私钥。`up --force` 跳过 `parent` 校验，由服务端按目标车道当前 `head` 追加，因此可以把别处的快照拉下来再推回自己的车道。
+`down` 的 `--namespace` 与 `--deviceId` 指定读取源车道，缺省为自身；签名仍使用本设备的私钥。`up` 一律以目标车道当前 `head` 为父追加，因此可以把别处的快照拉下来再推回自己的车道。
 
 同步清单有两种位置：
 
@@ -322,19 +322,17 @@ strategy = "full"
 <dir>/
   .syncc.toml
   .sync/
-    state.json
     sync.lock
     staging/
 ```
 
-`sync.lock` 用 `flock` 独占，同目录的并发实例直接失败。`staging/` 是本次操作的临时副本，成功或失败都会清理。
+`sync.lock` 用 `flock` 独占，同目录的并发实例直接失败。`staging/` 是本次操作的临时副本，成功或失败都会清理。目录本身不保存同步进度，车道状态只存在于服务端。
 
 `up`：
 
 1. 取独占锁，解析清单并扫描，sha256 在复制进 `staging/` 时计算；
-2. 对缺失的 blob 先 `HEAD` 再 `PUT`，已记录在 state 中的 sha256 直接跳过；
-3. `nonce = max(now_ms, state.nonce + 1)`，以 `parent = state.seq` 提交；`--force` 时服务端忽略该值；
-4. `201`/`200` 后写 `state.json`；`412` 输出冲突 JSON 并提示先 `down` 或加 `--force`，不自动重试。
+2. 提交清单；服务端对比自己持有的 blob，返回 `missing` 列表时按列表 `PUT`，再提交一次；
+3. `201`/`200` 即结束；客户端不保存同步进度，重复执行结果一致。
 
 ```mermaid
 sequenceDiagram
@@ -345,25 +343,20 @@ sequenceDiagram
 
     C->>L: 取锁、解析清单、扫描
     C->>L: 复制进 staging/ 并计算 sha256
-    loop 每个不在 state 中的 sha256
-        C->>S: HEAD .../blobs/{sha256}
-        S-->>C: 204 已存在 / 404 缺失
-        opt 404
+    Note over C,S: 请求体 {nonce, files}
+    C->>S: POST .../snapshots
+    alt 422 BLOB_MISSING 带 missing 列表
+        S-->>C: 缺失的 sha256
+        loop 每个缺失摘要
             C->>S: PUT .../blobs/{sha256}
             S-->>C: 204
         end
-    end
-    Note over C,S: 请求体 {nonce, parent=state.seq, force, files}
-    C->>S: POST .../snapshots
-    alt 412 REF_MOVED
-        S-->>C: {head}
-        Note over C: stderr 输出冲突，退出码 5，不写 state
-    else 200 内容未变
-        S-->>C: {seq=head, parent=head}
-        C->>L: 写 state.json
+        C->>S: POST .../snapshots
+        S-->>C: 201 追加 / 200 内容未变
     else 201 追加
         S-->>C: {seq=head+1, parent=head}
-        C->>L: 写 state.json
+    else 200 内容未变
+        S-->>C: {seq=head, parent=head}
     end
     Note over C: stdout 输出结果 JSON
 ```
@@ -374,7 +367,6 @@ sequenceDiagram
 2. 从源车道（`--namespace`/`--deviceId`，缺省自身）取最新（或 `--seq`）快照，只保留清单范围内的条目；
 3. 与目标 sha256 相同的本地文件硬链接进 `staging/`，其余按需下载 blob 并校验；
 4. 按策略部署：`update`（缺省）直接覆盖，`full` 先清空清单范围内的旧内容；两者都不动范围外的路径；
-5. 更新 `state.json` 的 `seq` 与文件表；空车道把两者复位为零。
 
 ```mermaid
 sequenceDiagram
@@ -387,7 +379,6 @@ sequenceDiagram
     C->>S: GET .../snapshots/latest（或 /{seq}）
     alt 空车道 404 SNAPSHOT_NOT_FOUND
         S-->>C: 404
-        C->>L: state.seq = 0，清空文件表
         Note over C: stdout 输出 snapshot: null
     else 有快照
         S-->>C: {seq, parent, createdAt, files}
@@ -399,18 +390,10 @@ sequenceDiagram
             C->>L: 写入 staging/，设置 mode 与 mtime
         end
         Note over C,L: update 直接部署，full 先清空范围内旧内容
-        C->>L: staging/ 移入目录，写 state.json {seq, files}
+        C->>L: staging/ 移入目录
         Note over C: stdout 输出结果 JSON
     end
 ```
-
-本地状态 `<dir>/.sync/state.json`：
-
-```json
-{"seq":12,"nonce":1765000000123,"files":{"notes/todo.md":{"sha256":"...","size":123,"mtime":1794419423123,"mode":420}}}
-```
-
-状态只记录「这个目录上次同步到哪里」，不记录身份：车道由配置与清单决定，换 `deviceId` 或 `namespace` 就是换一条车道。目标车道为空时 `up` 直接忽略旧 `seq` 推送，响应里 `parent` 为 `0`；目标车道已有内容时旧 `seq` 与 `head` 不符会得到 `412`，需要先 `down` 或改用 `up --force`。空车道 `down` 仍会把 `seq` 与文件表复位。
 
 ## 10. 配置
 
@@ -467,12 +450,11 @@ sequenceDiagram
 | `METHOD_NOT_ALLOWED` | 405 | 方法不允许 |
 | `NONCE_REPLAY` | 409 | nonce 未推进 |
 | `DAMAGED_SNAPSHOT` | 409 | 快照文件损坏 |
-| `REF_MOVED` | 412 | `parent` 与 head 不符，响应带 `head`；`force` 可跳过 |
 | `TOO_LARGE` | 413 | 超出大小上限 |
 | `LANE_INVALID` | 422 | namespace 或 deviceId 不合规范 |
 | `MANIFEST_INVALID` | 422 | manifest 结构不合法 |
 | `TAG_INVALID` | 422 | 标签名不合法 |
-| `BLOB_MISSING` | 422 | 引用的 blob 不存在 |
+| `BLOB_MISSING` | 422 | 引用的 blob 不存在，响应带 `missing` 数组 |
 | `BLOB_MISMATCH` | 422 | blob 长度、哈希或摘要格式不符 |
 | `GC_RUNNING` | 423 | 回收正在进行 |
 | `INTERNAL` | 500 | 服务端内部错误 |
@@ -492,7 +474,6 @@ sequenceDiagram
 
 - blob 读取是否额外要求「该设备引用过这个哈希」。当前实现为任意有效公钥可读，哈希本身即能力。
 - `.syncc.toml` 的 glob 语义（是否支持 `!` 取反、大括号展开）。
-- 同一目录被多台设备交替使用时，`state.json` 只有一份进度，两台设备会互相推进 `seq`；是否按 `deviceId` 分别保存。
 
 ## 15. 构建与发版
 

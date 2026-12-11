@@ -1,6 +1,6 @@
 # sync-center
 
-设备间的文件同步中心。服务端保存按 namespace 组织的只追加车道，以及全局去重的 blob。车道之间完全独立：一次上传只改变发起车道自己的历史；跨车道内容通过 `down --namespace/--deviceId` 指定来源、再 `up --force` 推回的方式引入。
+设备间的文件同步中心。服务端保存按 namespace 组织的只追加车道，以及全局去重的 blob。车道之间完全独立：一次上传只改变发起车道自己的历史；跨车道内容通过 `down --namespace/--deviceId` 指定来源、再 `up` 推回的方式引入。
 
 服务端不保存任何共享密钥：每个请求由设备的 ed25519 私钥签名，`deviceId` 在首次写入时绑定到该公钥，此后不可更换。
 
@@ -98,7 +98,6 @@ mkdir -p dist && cp client/target/release/syncc dist/syncc
 ./dist/syncc down ~/notes            # 拉取最新快照，让目录与之一致
 ./dist/syncc down ~/notes --seq 3    # 回滚到指定快照
 ./dist/syncc down ~/notes --namespace notes --deviceId other  # 从另一车道拉取
-./dist/syncc up ~/notes --force      # 忽略本地 seq，按远端 head 追加
 ./dist/syncc report ~/notes          # 配置、私钥、清单、锁与连通性
 ```
 
