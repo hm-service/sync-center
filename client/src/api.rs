@@ -11,7 +11,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::state::FileMeta;
+use crate::local::FileMeta;
 
 const HEADER_PUBKEY: &str = "X-Syncc-Pubkey";
 const HEADER_SIGNATURE: &str = "X-Syncc-Signature";
@@ -55,11 +55,15 @@ pub struct CommitResult {
     pub created_at: i64,
 }
 
+/// 提交结果：要么已经落定，要么服务端列出仍然缺失的 blob。
+pub enum CommitOutcome {
+    Done(CommitResult),
+    Missing(Vec<String>),
+}
+
 #[derive(Serialize)]
 struct CommitBody {
     nonce: u64,
-    parent: u64,
-    force: bool,
     files: Vec<CommitFile>,
 }
 
@@ -72,12 +76,12 @@ struct CommitFile {
     mtime: i64,
 }
 
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct ErrorBody {
     code: Option<String>,
     detail: Option<String>,
-    head: Option<u64>,
+    #[serde(default)]
+    missing: Vec<String>,
 }
 
 pub struct Api {
@@ -90,7 +94,12 @@ pub struct Api {
 }
 
 impl Api {
-    pub fn new(server: &str, namespace: &str, device_id: &str, signing_key: SigningKey) -> Result<Self> {
+    pub fn new(
+        server: &str,
+        namespace: &str,
+        device_id: &str,
+        signing_key: SigningKey,
+    ) -> Result<Self> {
         let client = Client::builder()
             .user_agent(concat!("syncc/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
@@ -138,25 +147,10 @@ impl Api {
         Ok(Some(response.json()?))
     }
 
-    pub fn blob_exists(&self, sha256: &str) -> Result<bool> {
-        let path = format!("{}/blobs/{}", self.lane(), sha256);
-        let response = self.read_request("HEAD", &path, &[])?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !status.is_success() {
-            let (status, body) = error_payload(response);
-            return Err(failure(status, body, "查询 blob"));
-        }
-        Ok(true)
-    }
-
     pub fn put_blob(&self, sha256: &str, nonce: u64, file: fs::File) -> Result<()> {
         let path = format!("{}/blobs/{}", self.lane(), sha256);
         let message = blob_message(&self.namespace, &self.device_id, nonce, sha256);
-        let response =
-            self.write_request("PUT", &path, nonce, &message, Body::from(file))?;
+        let response = self.write_request("PUT", &path, nonce, &message, Body::from(file))?;
         ensure_success(response, "上传 blob")?;
         Ok(())
     }
@@ -178,17 +172,11 @@ impl Api {
         Ok(())
     }
 
-    pub fn commit(
-        &self,
-        nonce: u64,
-        parent: u64,
-        files: &BTreeMap<String, FileMeta>,
-        force: bool,
-    ) -> Result<CommitResult> {
+    /// 提交清单；服务端按当前 head 追加，父序号对客户端透明。
+    /// 缺少 blob 时不视为失败，返回服务端给出的补传清单。
+    pub fn commit(&self, nonce: u64, files: &BTreeMap<String, FileMeta>) -> Result<CommitOutcome> {
         let body = CommitBody {
             nonce,
-            parent,
-            force,
             files: files
                 .iter()
                 .map(|(path, meta)| CommitFile {
@@ -204,10 +192,16 @@ impl Api {
             .map_err(|err| Error::usage(format!("序列化提交请求失败: {err}")))?;
         let message = manifest_message(&self.namespace, &self.device_id, nonce, files);
         let path = format!("{}/snapshots", self.lane());
-        let response =
-            self.write_request("POST", &path, nonce, &message, Body::from(payload))?;
+        let response = self.write_request("POST", &path, nonce, &message, Body::from(payload))?;
+        if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            let (status, body) = error_payload(response);
+            if body.code.as_deref() == Some("BLOB_MISSING") {
+                return Ok(CommitOutcome::Missing(body.missing));
+            }
+            return Err(failure(status, body, "提交快照"));
+        }
         let response = ensure_success(response, "提交快照")?;
-        Ok(response.json()?)
+        Ok(CommitOutcome::Done(response.json()?))
     }
 
     fn read_request(&self, method: &str, path: &str, query: &[(&str, String)]) -> Result<Response> {
@@ -320,7 +314,6 @@ fn blob_message(namespace: &str, device_id: &str, nonce: u64, sha256: &str) -> V
     format!("sync-center/v2/blob\0{namespace}\0{device_id}\0{nonce}\0{sha256}").into_bytes()
 }
 
-
 fn ensure_success(response: Response, action: &str) -> Result<Response> {
     if response.status().is_success() {
         return Ok(response);
@@ -333,15 +326,14 @@ fn error_payload(response: Response) -> (StatusCode, ErrorBody) {
     let status = response.status();
     let text = response.text().unwrap_or_default();
     let body = serde_json::from_str(&text).unwrap_or_else(|_| ErrorBody {
-        code: None,
         detail: Some(text.chars().take(300).collect()),
-        head: None,
+        ..ErrorBody::default()
     });
     (status, body)
 }
 
 fn failure(status: StatusCode, body: ErrorBody, action: &str) -> Error {
-    let ErrorBody { code, detail, head } = body;
+    let ErrorBody { code, detail, .. } = body;
     let code = code.unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
     let detail = detail.unwrap_or_default();
     let label = if detail.is_empty() {
@@ -355,15 +347,11 @@ fn failure(status: StatusCode, body: ErrorBody, action: &str) -> Error {
         409 => {
             let hint = match code.as_str() {
                 "DEVICE_OWNED" => "；该设备已绑定到另一把公钥",
-                "NONCE_REPLAY" => "；本地 nonce 未领先服务端，请检查 .sync/state.json 是否被回滚或复制",
+                "NONCE_REPLAY" => "；请求序号未领先服务端",
                 _ => "",
             };
             Error::conflict(format!("{message}{hint}"), None)
         }
-        412 => Error::conflict(
-            format!("{message}；本地 seq 与远端 head 不符，请先运行 syncc down <dir> 或加 --force"),
-            head,
-        ),
         500..=599 => Error::network(message),
         _ => Error::usage(message),
     }

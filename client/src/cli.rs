@@ -49,9 +49,6 @@ pub enum Command {
     Up {
         /// 同步目录
         dir: PathBuf,
-        /// 忽略本地 seq，强制以远端当前 head 为父提交
-        #[arg(long)]
-        force: bool,
         /// 目标 namespace；缺省为清单或配置中的值
         #[arg(long, value_name = "NAME")]
         namespace: Option<String>,

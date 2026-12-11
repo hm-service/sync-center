@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::fs::TryLockError;
 use std::io::{Read, Write};
@@ -12,13 +12,13 @@ use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::api::{Api, NonceSource, RemoteFile, Snapshot};
+use crate::api::{Api, CommitOutcome, NonceSource, RemoteFile, Snapshot};
 use crate::cli::Cli;
 use crate::config::{self, Manifest};
 use crate::error::{Error, Result};
 use crate::output;
 use crate::scan;
-use crate::state::{self, FileMeta};
+use crate::local::{self, FileMeta};
 
 struct Session {
     namespace: String,
@@ -278,7 +278,7 @@ struct UpResult {
     skipped: Vec<scan::Skipped>,
 }
 
-pub fn up(cli: &Cli, dir: &Path, force: bool) -> Result<()> {
+pub fn up(cli: &Cli, dir: &Path) -> Result<()> {
     let dir = canonical_dir(dir)?;
     let _lock = DirLock::acquire(&dir, false)?;
     let manifest = config::resolve_manifest(&dir, cli.sync_config.as_deref())?;
@@ -314,34 +314,35 @@ pub fn up(cli: &Cli, dir: &Path, force: bool) -> Result<()> {
         );
     }
 
-    let mut state = state::load(&dir)?;
-    let known: HashSet<String> = state.files.values().map(|meta| meta.sha256.clone()).collect();
-    let mut nonces = NonceSource::new(state.nonce);
+    // 先提交清单：服务端对比自己持有的 blob，返回仍需上传的摘要。
+    let mut nonces = NonceSource::new(0);
     let mut uploaded = 0usize;
-    let mut reused = 0usize;
-    let mut seen: HashSet<String> = HashSet::new();
-    for (path, meta) in &staged {
-        if !seen.insert(meta.sha256.clone()) {
-            continue;
+    let mut outcome = session.api.commit(nonces.next(), &staged)?;
+    if let CommitOutcome::Missing(missing) = &outcome {
+        let by_digest: HashMap<&str, &str> = staged
+            .iter()
+            .map(|(path, meta)| (meta.sha256.as_str(), path.as_str()))
+            .collect();
+        for digest in missing {
+            let path = by_digest.get(digest.as_str()).copied().ok_or_else(|| {
+                Error::usage(format!("服务端要求的 blob {digest} 不在本次清单中"))
+            })?;
+            let temporary = staging.path().join(path);
+            let handle = fs::File::open(&temporary)
+                .map_err(|err| Error::io_context(&temporary, "打开暂存文件失败", err))?;
+            session.api.put_blob(digest, nonces.next(), handle)?;
+            uploaded += 1;
         }
-        if known.contains(&meta.sha256) || session.api.blob_exists(&meta.sha256)? {
-            reused += 1;
-            continue;
-        }
-        let handle = fs::File::open(staging.path().join(path))
-            .map_err(|err| Error::io_context(&staging.path().join(path), "打开暂存文件失败", err))?;
-        session.api.put_blob(&meta.sha256, nonces.next(), handle)?;
-        uploaded += 1;
+        outcome = session.api.commit(nonces.next(), &staged)?;
     }
-
-    let nonce = nonces.next();
-    let parent = state.seq;
-    let result = session.api.commit(nonce, parent, &staged, force)?;
-
-    state.seq = result.seq;
-    state.nonce = nonce;
-    state.files = staged;
-    state.save(&dir)?;
+    let result = match outcome {
+        CommitOutcome::Done(result) => result,
+        CommitOutcome::Missing(missing) => {
+            return Err(Error::usage(format!("补传后仍缺少 {} 个 blob", missing.len())));
+        }
+    };
+    let unique: HashSet<&str> = staged.values().map(|meta| meta.sha256.as_str()).collect();
+    let reused = unique.len().saturating_sub(uploaded);
 
     output::print(
         cli,
@@ -446,25 +447,13 @@ pub fn down(cli: &Cli, dir: &Path, seq: Option<u64>) -> Result<()> {
         move_tree(staging.path(), &dir)?;
         drop(staging);
 
-        let mut state = state::load(&dir)?;
-        state.seq = snapshot.seq;
-        state.files = target;
-        state.save(&dir)?;
-
-        written = state.files.len();
+        written = target.len();
         snapshot_info = Some(SnapshotInfo {
             seq: snapshot.seq,
             parent: snapshot.parent,
             created_at: snapshot.created_at,
             total_bytes: snapshot.total_bytes,
         });
-    } else {
-        // 空车道没有内容可部署，但要把书签复位：换设备或换 namespace 后，
-        // 旧的 seq 会让下一次 up 立刻 412，而这里正是恢复点。
-        let mut state = state::load(&dir)?;
-        state.seq = 0;
-        state.files.clear();
-        state.save(&dir)?;
     }
 
     output::print(
@@ -771,10 +760,10 @@ struct DirLock {
 
 impl DirLock {
     fn acquire(dir: &Path, shared: bool) -> Result<Self> {
-        let sync = dir.join(state::SYNC_DIR);
+        let sync = dir.join(local::SYNC_DIR);
         fs::create_dir_all(&sync)
             .map_err(|err| Error::io_context(&sync, "创建 .sync 目录失败", err))?;
-        let path = state::lock_path(dir);
+        let path = local::lock_path(dir);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -814,7 +803,7 @@ struct Staging {
 
 impl Staging {
     fn new(dir: &Path) -> Result<Self> {
-        let path = state::staging_path(dir);
+        let path = local::staging_path(dir);
         if path.exists() {
             fs::remove_dir_all(&path)
                 .map_err(|err| Error::io_context(&path, "清理 staging 目录失败", err))?;
@@ -975,7 +964,7 @@ fn is_sha256(value: &str) -> bool {
 
 fn check_busy(dir: &Path) -> Result<()> {
     let root = dir.to_path_buf();
-    let sync_dir = dir.join(state::SYNC_DIR);
+    let sync_dir = dir.join(local::SYNC_DIR);
     let me = std::process::id();
     let mut busy: Vec<(u32, PathBuf)> = Vec::new();
 
@@ -1033,7 +1022,7 @@ fn clear_scope(dir: &Path, manifest: &Manifest) -> Result<()> {
                     entry.map_err(|err| Error::io_context(dir, "读取目录项失败", err))?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name == state::SYNC_DIR || name.as_ref() == config::SYNC_FILE {
+                if name == local::SYNC_DIR || name.as_ref() == config::SYNC_FILE {
                     continue;
                 }
                 remove_path(&entry.path())?;

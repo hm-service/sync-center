@@ -3,9 +3,9 @@ mod cli;
 mod commands;
 mod config;
 mod error;
+mod local;
 mod output;
 mod scan;
-mod state;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -14,7 +14,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match &cli.command {
         Command::Init { .. } => commands::init(&cli),
-        Command::Up { dir, force, .. } => commands::up(&cli, dir, *force),
+        Command::Up { dir, .. } => commands::up(&cli, dir),
         Command::Down { dir, seq, .. } => commands::down(&cli, dir, *seq),
         Command::Report { dir, .. } => commands::report(&cli, dir.as_deref()),
     };

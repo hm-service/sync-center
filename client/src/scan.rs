@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Manifest;
 use crate::error::{Error, Result};
-use crate::state::FileMeta;
+use crate::local::FileMeta;
 
 #[derive(Debug)]
 pub struct ScannedFile {

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::state::SYNC_DIR;
+use crate::local::SYNC_DIR;
 
 pub const CONFIG_FILE: &str = "config.toml";
 pub const SYNC_FILE: &str = ".syncc.toml";
