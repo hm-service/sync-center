@@ -33,9 +33,9 @@ mkdir -p dist
 ```bash
 podman build -f server/Dockerfile -t localhost/sync-center:v2 .
 set -a; . server/.env.local; set +a
-podman run --rm -d --name sync-center -p 8080:8080 \\
-    -v "$PWD/server/.data:/data" \\
-    -e ADMIN_PASSWORD -e READYZ_TOKEN -e DATA_DIR=/data \\
+podman run --rm -d --name sync-center -p 8080:8080 \
+    -v "$PWD/server/.data:/data" \
+    -e ADMIN_PASSWORD -e READYZ_TOKEN -e DATA_DIR=/data \
     localhost/sync-center:v2
 podman logs -f sync-center
 ```
@@ -50,8 +50,8 @@ mkdir -p dist
 for os in linux windows; do
   for arch in amd64 arm64; do
     suffix=""; [ "$os" = windows ] && suffix=".exe"
-    (cd server && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \\
-      go build -ldflags="-w -s -X main.version=dev" -trimpath \\
+    (cd server && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+      go build -ldflags="-w -s -X main.version=dev" -trimpath \
       -o "../dist/sync-center-$os-$arch$suffix" .)
   done
 done

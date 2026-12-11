@@ -258,7 +258,7 @@ OPTIONS:
   --pretty                缩进输出 JSON
 
   init [--namespace NAME] [--deviceId ID]                  生成配置与私钥，输出身份
-  up <dir> [--namespace NAME] [--deviceId ID]    上传目录内容并提交快照
+  up <dir> [--namespace NAME] [--deviceId ID]                 上传目录内容并提交快照
   down <dir> [--seq N] [--namespace NAME] [--deviceId ID]  下载快照并让目录内容与之一致
   report [dir] [--namespace NAME] [--deviceId ID]          输出配置、私钥、清单、锁与连通性检查
 ```
@@ -424,7 +424,7 @@ sequenceDiagram
 
 `RETAIN_PER_DEVICE` 大于 0 时，提交后裁掉该车道最旧的多余快照；标签指向的快照不裁。默认不裁剪。
 
-垃圾回收清理两类对象：不被任何存活快照引用的 blob，以及 `tmp/` 中超过 1 小时的临时文件。候选来自 `blobs/` 目录，与各车道存活快照的引用集合求差。回收正在进行时再次触发返回 `423 GC_RUNNING`。
+垃圾回收清理两类对象：不被任何存活快照引用、且写入超过 1 小时的 blob，以及 `tmp/` 中超过 1 小时的临时文件。候选来自 `blobs/` 目录，与各车道存活快照的引用集合求差；宽限期保证「已上传、尚未提交」的 blob 不会被提前删掉。回收正在进行时再次触发返回 `423 GC_RUNNING`。
 
 任何快照文件无法解析时回收整体失败并返回 `409 DAMAGED_SNAPSHOT`，不删除任何 blob。
 
