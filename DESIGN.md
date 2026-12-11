@@ -297,7 +297,7 @@ device_id = "laptop-a1b2"
 
 | 位置 | `paths` 语义 |
 |---|---|
-| `<dir>/.sync/sync.toml` | 相对 `<dir>` |
+| `<dir>/.syncc.toml` | 相对 `<dir>` |
 | `--sync-config <file>` | 绝对路径，且必须位于 `<dir>` 内 |
 
 两者都没有时同步整个目录。
@@ -320,8 +320,8 @@ strategy = "full"
 
 ```
 <dir>/
+  .syncc.toml
   .sync/
-    sync.toml
     state.json
     sync.lock
     staging/
@@ -491,16 +491,16 @@ sequenceDiagram
 ## 14. 未决
 
 - blob 读取是否额外要求「该设备引用过这个哈希」。当前实现为任意有效公钥可读，哈希本身即能力。
-- `sync.toml` 的 glob 语义（是否支持 `!` 取反、大括号展开）。
+- `.syncc.toml` 的 glob 语义（是否支持 `!` 取反、大括号展开）。
 - 同一目录被多台设备交替使用时，`state.json` 只有一份进度，两台设备会互相推进 `seq`；是否按 `deviceId` 分别保存。
 
 ## 15. 构建与发版
 
 | 项 | 说明 |
 |---|---|
-| 工具链 | Go 1.27.4、Node 26.15.0、pnpm 12.28.0、Rust（客户端） |
+| 工具链 | Go 1.27.5、Node 26.15.0、pnpm 12.28.0、Rust（客户端） |
 | 前端 | `frontend/dist` 由 `go:embed` 嵌入二进制，构建前端后再交叉编译 |
-| 四端 | `CGO_ENABLED=0` 纯静态：`.dist/sync-center-server-<os>-<arch>[.exe]`，`os` 取 linux / windows，`arch` 取 amd64 / arm64 |
+| 四端 | `CGO_ENABLED=0` 纯静态：`dist/sync-center-<os>-<arch>[.exe]`；发版文件名为 `sync-center-vYYYY.MM.DD-x-<os>-<arch>[.exe]` |
 | 版本号 | `vYYYY.MM.DD-x` 由 `-X main.version` 注入，启动日志的 `version` 字段可见；本地构建为 `dev` |
 | Windows 差异 | 系统不支持目录 fsync，`syncDir` 在 Windows 上为空操作（`app/syncdir_windows.go`） |
 | CI | push 到 main 只跑测试；tag 或手动运行 Release 构建四端二进制与多架构镜像，并创建 GitHub Release |

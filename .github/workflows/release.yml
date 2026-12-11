@@ -80,8 +80,8 @@ jobs:
                   cache-dependency-path: server/go.sum
 
             - name: Set up pnpm
-             uses: pnpm/action-setup@v6
-             with:
+              uses: pnpm/action-setup@v6
+              with:
                   version: 12.28.0
 
             - name: Set up Node
@@ -101,7 +101,7 @@ jobs:
                   mkdir -p ../dist
                   for os in linux windows; do
                     for arch in amd64 arm64; do
-                      out="../dist/sync-center-server-$VERSION-$os-$arch"
+                      out="../dist/sync-center-$VERSION-$os-$arch"
                       if [ "$os" = "windows" ]; then
                         out="$out.exe"
                       fi
@@ -114,7 +114,7 @@ jobs:
               uses: actions/upload-artifact@v4
               with:
                   name: binaries
-                  path: dist/sync-center-server-*
+                  path: dist/sync-center-*
                   if-no-files-found: error
 
     image:

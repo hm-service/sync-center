@@ -10,7 +10,7 @@
 - `TZ` 不预定：为空时沿用运行环境时区（容器里没有 `/etc/localtime` 即 UTC），非空只校验合法地名，不改 `time.Local`。
 - 服务端不保存共享密钥：全部请求由设备 ed25519 私钥签名，`deviceId` 首次写入时绑定公钥。
 - 管理面登录走 Argon2id，统一延迟为 1 秒加 0–200 ms 抖动。
-- 部署用 Quadlet 单容器 `sync-center.container`，健康检查只打 `/livez`。
+- 部署用 Quadlet 单容器 `sync-center.container`；运行镜像是 distroless，容器内没有 shell 与 `wget`，健康检查由外部探针打 `/livez`。
 - 项目以 Linux 为运行目标；Windows 只做编译与试跑，目录 fsync 在 Windows 上是空操作。
 
 ## 2. 工程约定

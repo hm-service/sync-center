@@ -26,7 +26,7 @@
     "app.overview.stat.bytes": "Size",
     "app.overview.stat.bytes_sub": "after dedup",
     "app.overview.empty_title": "No namespaces yet",
-    "app.overview.empty_body": "Appears once a client uploads, named by the namespace in sync.toml.",
+    "app.overview.empty_body": "Appears once a client uploads, named by the namespace in .syncc.toml.",
     "app.overview.device_count.one": "{0} device",
     "app.overview.device_count.other": "{0} devices",
     "app.unit.devices.one": "{0} device",

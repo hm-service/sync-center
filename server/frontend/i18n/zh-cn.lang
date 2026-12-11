@@ -26,7 +26,7 @@
     "app.overview.stat.bytes": "占用",
     "app.overview.stat.bytes_sub": "去重后",
     "app.overview.empty_title": "尚无命名空间",
-    "app.overview.empty_body": "客户端首次上传后，按 sync.toml 里的 namespace 自动出现。",
+    "app.overview.empty_body": "客户端首次上传后，按 .syncc.toml 里的 namespace 自动出现。",
     "app.overview.device_count.other": "{0} 台设备",
     "app.unit.devices.other": "{0} 台",
     "app.namespace.subtitle": "同一命名空间下的设备各自维护独立车道，可通过客户端互相拉取快照。",

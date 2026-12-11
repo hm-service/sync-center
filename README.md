@@ -10,7 +10,7 @@
 |---|---|
 | `server/` | Go 服务端：数据面 `/api/v2/{namespace}/{deviceId}`、管理面 `/api/admin`、内嵌管理面板 |
 | `client/` | Rust 客户端 `syncc`：`init` / `up` / `down` / `report` |
-| `dist/` | 客户端构建产物 `syncc`（git 忽略，由 `cargo build` 生成） |
+| `dist/` | 构建产物（git 忽略）：服务端二进制与客户端 `syncc` |
 | `DESIGN.md` | 设备绑定、签名与 nonce、存储布局、API、错误码 |
 
 ## 本地运行
@@ -20,10 +20,10 @@ export ADMIN_PASSWORD="$(openssl rand -hex 16)"
 export READYZ_TOKEN="$(openssl rand -hex 16)"
 export DATA_DIR="$PWD/server/.data"
 export PORT=8080
-mkdir -p .dist
+mkdir -p dist
 (cd server/frontend && pnpm install --frozen-lockfile && pnpm build)
-(cd server && CGO_ENABLED=0 go build -ldflags="-w -s" -trimpath -o ../.dist/sync-center-server-linux-amd64 .)
-./.dist/sync-center-server-linux-amd64
+(cd server && CGO_ENABLED=0 go build -ldflags="-w -s" -trimpath -o ../dist/sync-center-linux-amd64 .)
+./dist/sync-center-linux-amd64
 ```
 
 管理面板：<http://127.0.0.1:8080/>（口令为 `ADMIN_PASSWORD`）。设备无需预先注册：客户端第一次 `up` 时，服务端把 `deviceId` 绑定到请求签名所用的公钥；换一把公钥写同一 `deviceId` 会得到 `403 DEVICE_OWNED`。
@@ -35,34 +35,34 @@ podman build -f server/Dockerfile -t localhost/sync-center:v2 .
 set -a; . server/.env.local; set +a
 podman run --rm -d --name sync-center -p 8080:8080 \\
     -v "$PWD/server/.data:/data" \\
-    -e ADMIN_PASSWORD -e READYZ_TOKEN -e TZ=Asia/Shanghai -e DATA_DIR=/data \\
+    -e ADMIN_PASSWORD -e READYZ_TOKEN -e DATA_DIR=/data \\
     localhost/sync-center:v2
 podman logs -f sync-center
 ```
 
 ## 构建与发版
 
-交叉编译四端到 `.dist/`（`CGO_ENABLED=0`，纯静态）：
+交叉编译四端到 `dist/`（`CGO_ENABLED=0`，纯静态）：
 
 ```bash
 (cd server/frontend && pnpm install --frozen-lockfile && pnpm build)
-mkdir -p .dist
+mkdir -p dist
 for os in linux windows; do
   for arch in amd64 arm64; do
     suffix=""; [ "$os" = windows ] && suffix=".exe"
     (cd server && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \\
       go build -ldflags="-w -s -X main.version=dev" -trimpath \\
-      -o "../.dist/sync-center-server-$os-$arch$suffix" .)
+      -o "../dist/sync-center-$os-$arch$suffix" .)
   done
 done
 ```
 
 | 平台 | 产物 |
 |---|---|
-| linux/amd64 | `.dist/sync-center-server-linux-amd64` |
-| linux/arm64 | `.dist/sync-center-server-linux-arm64` |
-| windows/amd64 | `.dist/sync-center-server-windows-amd64.exe` |
-| windows/arm64 | `.dist/sync-center-server-windows-arm64.exe` |
+| linux/amd64 | `dist/sync-center-linux-amd64` |
+| linux/arm64 | `dist/sync-center-linux-arm64` |
+| windows/amd64 | `dist/sync-center-windows-amd64.exe` |
+| windows/arm64 | `dist/sync-center-windows-arm64.exe` |
 
 版本号由 `VERSION` 注入（`-ldflags "-X main.version=..."`），本地直接构建保持 `dev`，启动日志的 `version` 字段可见。
 
@@ -105,7 +105,7 @@ mkdir -p dist && cp client/target/release/syncc dist/syncc
 所有命令向 stdout 输出单个 JSON 对象，`--pretty` 时缩进；错误写 stderr，同样是 JSON，并带退出码。
 
 ```json
-{"ok":true,"command":"up","dir":"/home/me/notes","manifest":"/home/me/notes/.sync/sync.toml","namespace":"notes","deviceId":"laptop-a1b2","scanned":12,"uploaded":2,"reused":10,"changed":true,"head":7,"parent":6,"createdAt":1796704392,"skipped":[]}
+{"ok":true,"command":"up","dir":"/home/me/notes","manifest":"/home/me/notes/.syncc.toml","namespace":"notes","deviceId":"laptop-a1b2","scanned":12,"uploaded":2,"reused":10,"changed":true,"head":7,"parent":6,"createdAt":1796704392,"skipped":[]}
 ```
 
-配置在 `~/.config/syncc/config.toml`，私钥在 `~/.config/syncc/device.key`（0600）；`--remote`、`--config`、`--device-key` 为全局选项，`--namespace`、`--deviceId` 属于各子命令。同步清单为 `<dir>/.sync/sync.toml`（TOML），缺省为整目录、`strategy = "update"`；`namespace` 优先级为 `--namespace` > 清单 > 配置。详见 `DESIGN.md` 第 9 节。
+配置在 `~/.config/syncc/config.toml`，私钥在 `~/.config/syncc/device.key`（0600）；`--remote`、`--config`、`--device-key` 为全局选项，`--namespace`、`--deviceId` 属于各子命令。同步清单为 `<dir>/.syncc.toml`（TOML），缺省为整目录、`strategy = "update"`；`namespace` 优先级为 `--namespace` > 清单 > 配置。详见 `DESIGN.md` 第 9 节。

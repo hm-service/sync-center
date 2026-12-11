@@ -11,7 +11,7 @@ RUN pnpm install --frozen-lockfile
 COPY server/frontend/ ./
 RUN pnpm build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -33,14 +33,11 @@ COPY --from=frontend /src/server/frontend/dist ./frontend/dist
 RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-w -s -X main.version=${VERSION}" -trimpath -o /out/sync-center-server .
 
-FROM alpine:3
+FROM gcr.io/distroless/static-debian13
 
-RUN apk --no-cache add ca-certificates tzdata
-
-WORKDIR /app
-COPY --from=builder /out/sync-center-server .
+COPY --from=builder /out/sync-center-server /app.bin
 
 VOLUME ["/data"]
 EXPOSE 8080
 
-CMD ["./sync-center-server"]
+ENTRYPOINT ["/app.bin"]
