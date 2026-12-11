@@ -3,6 +3,7 @@ package api_test
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,7 +20,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	digest := f.PutBlobAs(a, "notes", "dev-a", []byte("hello"))
 	files := []core.File{testenv.File("a.txt", digest, 5)}
 
-	resp, raw := f.CommitAs(a, "notes", "dev-a", 0, 100, files)
+	resp, raw := f.CommitAs(a, "notes", "dev-a", 100, files)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("commit: %d %s", resp.StatusCode, raw)
 	}
@@ -41,13 +42,13 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	}
 
 	// 相同内容重复提交是幂等的，不追加快照
-	resp, raw = f.CommitAs(a, "notes", "dev-a", 1, 101, files)
+	resp, raw = f.CommitAs(a, "notes", "dev-a", 101, files)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("repeat commit: %d %s", resp.StatusCode, raw)
 	}
 
 	again := f.PutBlobAs(a, "notes", "dev-a", []byte("hello again"))
-	resp, raw = f.CommitAs(a, "notes", "dev-a", 1, 102, []core.File{testenv.File("a.txt", again, 11)})
+	resp, raw = f.CommitAs(a, "notes", "dev-a", 102, []core.File{testenv.File("a.txt", again, 11)})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("second commit: %d %s", resp.StatusCode, raw)
 	}
@@ -65,12 +66,12 @@ func TestDeviceBinding(t *testing.T) {
 	a, b := f.Ident["a"], f.Ident["b"]
 	digest := f.PutBlobAs(a, "notes", "dev-a", []byte("hello"))
 	files := []core.File{testenv.File("a.txt", digest, 5)}
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 0, 100, files); resp.StatusCode != http.StatusCreated {
+	if resp, raw := f.CommitAs(a, "notes", "dev-a", 100, files); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("commit: %d %s", resp.StatusCode, raw)
 	}
 
 	// 另一把钥匙写同一设备：拒绝
-	if resp, raw := f.CommitAs(b, "notes", "dev-a", 1, 200, files); resp.StatusCode != http.StatusForbidden ||
+	if resp, raw := f.CommitAs(b, "notes", "dev-a", 200, files); resp.StatusCode != http.StatusForbidden ||
 		!strings.Contains(string(raw), "DEVICE_OWNED") {
 		t.Fatalf("other key commit: %d %s", resp.StatusCode, raw)
 	}
@@ -88,63 +89,125 @@ func TestDeviceBinding(t *testing.T) {
 	}
 
 	// deviceId 全局绑定，换命名空间仍是同一把钥匙
-	if resp, raw := f.CommitAs(a, "other", "dev-a", 0, 300, files); resp.StatusCode != http.StatusCreated {
+	if resp, raw := f.CommitAs(a, "other", "dev-a", 300, files); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("cross namespace commit: %d %s", resp.StatusCode, raw)
 	}
 }
 
-func TestCommitRejects(t *testing.T) {
+func TestCommitRules(t *testing.T) {
 	f := testenv.New(t)
 	a := f.Ident["a"]
 	digest := f.PutBlobAs(a, "notes", "dev-a", []byte("hello"))
 	files := []core.File{testenv.File("a.txt", digest, 5)}
 
-	// 空车道忽略旧 parent：换设备或换 namespace 后可以直接推
-	resp, raw := f.CommitAs(a, "notes", "dev-a", 5, 100, files)
+	// 空车道直接建第一条快照，父序号为 0
+	resp, raw := f.CommitAs(a, "notes", "dev-a", 100, files)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("empty lane with stale parent: %d %s", resp.StatusCode, raw)
+		t.Fatalf("first commit: %d %s", resp.StatusCode, raw)
 	}
 	first := testenv.Decode[struct {
 		Seq    uint64 `json:"seq"`
 		Parent uint64 `json:"parent"`
 	}](t, raw)
 	if first.Seq != 1 || first.Parent != 0 {
-		t.Fatalf("reset parent = %d, seq = %d; want 0 / 1", first.Parent, first.Seq)
-	}
-
-	// 车道已有内容后 parent 必须匹配
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 0, 101, files); resp.StatusCode != http.StatusPreconditionFailed {
-		t.Fatalf("parent mismatch: %d %s", resp.StatusCode, raw)
+		t.Fatalf("seq = %d, parent = %d; want 1 / 0", first.Seq, first.Parent)
 	}
 
 	// 内容相同不新增快照，但仍推进 nonce
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 1, 102, files); resp.StatusCode != http.StatusOK {
+	if resp, raw := f.CommitAs(a, "notes", "dev-a", 101, files); resp.StatusCode != http.StatusOK {
 		t.Fatalf("idempotent commit: %d %s", resp.StatusCode, raw)
 	}
 
-	// force 忽略本地 seq，一律以当前 head 为父追加
+	// 内容变化时以当前 head 为父追加，客户端不参与判断
 	other := f.PutBlobAs(a, "notes", "dev-a", []byte("world"))
-	forced := []core.File{testenv.File("a.txt", other, 5)}
-	resp, raw = f.CommitForce(a, "notes", "dev-a", 0, 150, forced)
+	resp, raw = f.CommitAs(a, "notes", "dev-a", 102, []core.File{testenv.File("a.txt", other, 5)})
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("forced commit: %d %s", resp.StatusCode, raw)
+		t.Fatalf("second commit: %d %s", resp.StatusCode, raw)
 	}
-	if result := testenv.Decode[struct {
+	second := testenv.Decode[struct {
 		Seq    uint64 `json:"seq"`
 		Parent uint64 `json:"parent"`
-	}](t, raw); result.Seq != 2 || result.Parent != 1 {
-		t.Fatalf("forced seq = %d, parent = %d; want 2 / 1", result.Seq, result.Parent)
+	}](t, raw)
+	if second.Seq != 2 || second.Parent != 1 {
+		t.Fatalf("seq = %d, parent = %d; want 2 / 1", second.Seq, second.Parent)
 	}
 
 	// nonce 必须递增
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 2, 102, files); resp.StatusCode != http.StatusConflict {
+	if resp, raw := f.CommitAs(a, "notes", "dev-a", 102, files); resp.StatusCode != http.StatusConflict {
 		t.Fatalf("nonce replay: %d %s", resp.StatusCode, raw)
 	}
 
-	// 引用不存在的 blob
+	// 缺失的 blob 一次列全
 	missing := strings.Repeat("a", 64)
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 2, 200, []core.File{testenv.File("b.txt", missing, 3)}); resp.StatusCode != http.StatusUnprocessableEntity {
+	missing2 := strings.Repeat("b", 64)
+	resp, raw = f.CommitAs(a, "notes", "dev-a", 200, []core.File{
+		testenv.File("b.txt", missing, 3),
+		testenv.File("c.txt", missing2, 3),
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("missing blob: %d %s", resp.StatusCode, raw)
+	}
+	body := testenv.Decode[struct {
+		Code    string   `json:"code"`
+		Missing []string `json:"missing"`
+	}](t, raw)
+	if body.Code != "BLOB_MISSING" || len(body.Missing) != 2 {
+		t.Fatalf("missing list = %+v", body)
+	}
+}
+
+func TestCommitSerialized(t *testing.T) {
+	f := testenv.New(t)
+	a := f.Ident["a"]
+	const workers = 4
+	blobs := make([]string, workers)
+	for i := range blobs {
+		blobs[i] = f.PutBlobAs(a, "notes", "dev-a", []byte{byte(i), byte(i >> 8)})
+	}
+
+	type outcome struct {
+		status int
+		seq    uint64
+		parent uint64
+		raw    []byte
+	}
+	results := make(chan outcome, workers)
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		go func(i int) {
+			<-start
+			resp, raw := f.CommitAs(a, "notes", "dev-a", uint64(1000+i), []core.File{testenv.File("a.txt", blobs[i], 2)})
+			var body struct {
+				Seq    uint64 `json:"seq"`
+				Parent uint64 `json:"parent"`
+			}
+			_ = json.Unmarshal(raw, &body)
+			results <- outcome{resp.StatusCode, body.Seq, body.Parent, raw}
+		}(i)
+	}
+	close(start)
+
+	// 并发提交同一车道：成功的那些必须各自接在一条完整的父链上，
+	// 其余的因 nonce 回退被拒。任何成功请求都不该看到半截的 head。
+	succeeded := 0
+	for i := 0; i < workers; i++ {
+		got := <-results
+		switch got.status {
+		case http.StatusCreated:
+			succeeded++
+			if got.parent != got.seq-1 {
+				t.Fatalf("seq %d parent = %d; want %d", got.seq, got.parent, got.seq-1)
+			}
+		case http.StatusConflict:
+			if !strings.Contains(string(got.raw), "NONCE_REPLAY") {
+				t.Fatalf("unexpected conflict: %s", got.raw)
+			}
+		default:
+			t.Fatalf("concurrent commit: %d %s", got.status, got.raw)
+		}
+	}
+	if succeeded == 0 {
+		t.Fatal("no concurrent commit succeeded")
 	}
 }
 
@@ -168,11 +231,11 @@ func TestTags(t *testing.T) {
 	f := testenv.New(t)
 	a := f.Ident["a"]
 	first := f.PutBlobAs(a, "notes", "dev-a", []byte("one"))
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 0, 100, []core.File{testenv.File("a.txt", first, 3)}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := f.CommitAs(a, "notes", "dev-a", 100, []core.File{testenv.File("a.txt", first, 3)}); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("commit: %d %s", resp.StatusCode, raw)
 	}
 	second := f.PutBlobAs(a, "notes", "dev-a", []byte("two"))
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 1, 101, []core.File{testenv.File("a.txt", second, 3)}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := f.CommitAs(a, "notes", "dev-a", 101, []core.File{testenv.File("a.txt", second, 3)}); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("commit: %d %s", resp.StatusCode, raw)
 	}
 
@@ -224,11 +287,11 @@ func TestAdminFlow(t *testing.T) {
 	f := testenv.New(t, "a", "b")
 	a, b := f.Ident["a"], f.Ident["b"]
 	fa := f.PutBlobAs(a, "notes", "dev-a", []byte("one"))
-	if resp, raw := f.CommitAs(a, "notes", "dev-a", 0, 100, []core.File{testenv.File("a.txt", fa, 3)}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := f.CommitAs(a, "notes", "dev-a", 100, []core.File{testenv.File("a.txt", fa, 3)}); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("commit a: %d %s", resp.StatusCode, raw)
 	}
 	fb := f.PutBlobAs(b, "notes", "dev-b", []byte("two"))
-	if resp, raw := f.CommitAs(b, "notes", "dev-b", 0, 200, []core.File{testenv.File("b.txt", fb, 3)}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := f.CommitAs(b, "notes", "dev-b", 200, []core.File{testenv.File("b.txt", fb, 3)}); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("commit b: %d %s", resp.StatusCode, raw)
 	}
 

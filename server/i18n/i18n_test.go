@@ -32,10 +32,10 @@ func TestText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := catalog.Text("zh-cn", "app.error.blob_missing", "abc"), "blob abc 不存在"; got != want {
+	if got, want := catalog.Text("zh-cn", "app.error.blobs_missing", 3), "有 3 个 blob 不存在"; got != want {
 		t.Errorf("zh-cn: got %q, want %q", got, want)
 	}
-	if got, want := catalog.Text("en-us", "app.error.ref_moved", 3, 7), "parent 3 does not match head 7"; got != want {
+	if got, want := catalog.Text("en-us", "app.error.blobs_missing", 2), "2 blobs are missing"; got != want {
 		t.Errorf("en-us: got %q, want %q", got, want)
 	}
 	if got, want := catalog.Text("en-us", "app.error.missing_key"), "app.error.missing_key"; got != want {

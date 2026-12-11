@@ -234,8 +234,8 @@ func totalBytes(files []core.File) int64 {
 	return total
 }
 
-// pruneLocked 按保留数裁掉最旧的快照，标签指向的保留。调用方持有 s.mu。
-func (s *Store) pruneLocked(namespace, deviceID string, keep int, pinned map[uint64]bool) error {
+// prune 按保留数裁掉最旧的快照，标签指向的保留。调用方持有该车道的信号量。
+func (s *Store) prune(namespace, deviceID string, keep int, pinned map[uint64]bool) error {
 	if keep <= 0 {
 		return nil
 	}

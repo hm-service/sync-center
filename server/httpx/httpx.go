@@ -36,12 +36,6 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, limit int64, value any) 
 	return nil
 }
 
-// errorBody 是错误响应体：code 是稳定的标识符，detail 是按语言渲染的文案。
-type errorBody struct {
-	Code   string `json:"code"`
-	Detail string `json:"detail"`
-}
-
 // Fail 按请求语言输出协议错误；未知错误一律 500，细节只进日志。
 func Fail(w http.ResponseWriter, logger *slog.Logger, r *http.Request, lang string, catalog *i18n.Catalog, err error) {
 	var protocol *core.Error
@@ -56,7 +50,13 @@ func Fail(w http.ResponseWriter, logger *slog.Logger, r *http.Request, lang stri
 func writeError(w http.ResponseWriter, lang string, catalog *i18n.Catalog, protocol *core.Error) {
 	w.Header().Set("Content-Language", lang)
 	w.Header().Set("Vary", "Accept-Language")
-	JSON(w, protocol.Status, errorBody{Code: protocol.Code, Detail: catalog.Text(lang, protocol.Key, protocol.Args...)})
+	body := make(map[string]any, 2+len(protocol.Data))
+	body["code"] = protocol.Code
+	body["detail"] = catalog.Text(lang, protocol.Key, protocol.Args...)
+	for key, value := range protocol.Data {
+		body[key] = value
+	}
+	JSON(w, protocol.Status, body)
 }
 
 // ClientIP 返回真实客户端地址：只有对端落在 trusted 内才采信转发头。

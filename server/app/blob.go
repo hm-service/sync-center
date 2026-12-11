@@ -31,20 +31,38 @@ func (s *Store) HasBlob(digest string) (bool, int64) {
 	return true, info.Size()
 }
 
-// checkBlob 校验 manifest 引用的内容确实存在且大小一致。
-func (s *Store) checkBlob(digest string, size int64) error {
-	info, err := os.Stat(s.blobPath(digest))
-	if err != nil {
-		return core.Fail(422, "BLOB_MISSING", "app.error.blob_missing", digest)
+// missingBlobs 返回清单中内容缺失的摘要，按摘要排序；存在但大小不符视为损坏。
+func (s *Store) missingBlobs(files []core.File) ([]string, error) {
+	seen := make(map[string]struct{}, len(files))
+	missing := make([]string, 0)
+	for _, file := range files {
+		if _, ok := seen[file.SHA256]; ok {
+			continue
+		}
+		seen[file.SHA256] = struct{}{}
+		info, err := os.Stat(s.blobPath(file.SHA256))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				missing = append(missing, file.SHA256)
+				continue
+			}
+			return nil, err
+		}
+		if info.Size() != file.Size {
+			return nil, core.Fail(422, "BLOB_MISMATCH", "app.error.blob_size_mismatch", file.SHA256, info.Size(), file.Size)
+		}
 	}
-	if info.Size() != size {
-		return core.Fail(422, "BLOB_MISMATCH", "app.error.blob_size_mismatch", digest, info.Size(), size)
-	}
-	return nil
+	sort.Strings(missing)
+	return missing, nil
 }
 
 // PutBlob 流式写入并按内容校验哈希；内容已存在时不重复落盘。
-func (s *Store) PutBlob(digest string, body io.Reader, maxBytes int64) (int64, error) {
+// 与同车道提交串行，避免上传与回收交错。
+func (s *Store) PutBlob(namespace, deviceID, digest string, body io.Reader, maxBytes int64) (int64, error) {
+	s.gate.RLock()
+	defer s.gate.RUnlock()
+	_, release := s.acquireLane(namespace + "/" + deviceID)
+	defer release()
 	if exists, _ := s.HasBlob(digest); exists {
 		return 0, nil
 	}
@@ -138,12 +156,21 @@ func (s *Store) countBlobs() (int, int64, error) {
 // 任何快照读不出来时整体失败，宁可留垃圾也不误删。
 func (s *Store) Garbage(grace time.Duration) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.gc {
+		s.mu.Unlock()
 		return 0, core.Fail(423, "GC_RUNNING", "app.error.gc_running")
 	}
 	s.gc = true
-	defer func() { s.gc = false }()
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.gc = false
+		s.mu.Unlock()
+	}()
+
+	// 写闸让回收与全部车道写入互斥；宽限期留给「已上传、尚未提交」的 blob。
+	s.gate.Lock()
+	defer s.gate.Unlock()
 
 	referenced := make(map[string]struct{})
 	for _, lane := range s.Lanes() {
@@ -168,9 +195,20 @@ func (s *Store) Garbage(grace time.Duration) (int, error) {
 
 	var stale []string
 	if err := s.walkBlobs(func(digest, path string, _ int64) error {
-		if _, ok := referenced[digest]; !ok {
-			stale = append(stale, path)
+		if _, ok := referenced[digest]; ok {
+			return nil
 		}
+		info, err := os.Stat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if time.Since(info.ModTime()) < grace {
+			return nil
+		}
+		stale = append(stale, path)
 		return nil
 	}); err != nil {
 		return 0, err

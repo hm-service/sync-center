@@ -25,11 +25,10 @@ type File struct {
 }
 
 // CommitRequest 是 POST /snapshots 的请求体。
+// 父序号由服务端按当前 head 决定，客户端不参与判断。
 type CommitRequest struct {
-	Nonce  uint64 `json:"nonce"`
-	Parent uint64 `json:"parent"`
-	Force  bool   `json:"force"`
-	Files  []File `json:"files"`
+	Nonce uint64 `json:"nonce"`
+	Files []File `json:"files"`
 }
 
 const (

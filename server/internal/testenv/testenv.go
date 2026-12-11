@@ -156,22 +156,10 @@ func (f *Fixture) PutBlobAs(who *Identity, namespace, deviceID string, content [
 	return digest
 }
 
-// CommitAs 以非 force 方式提交快照。
-func (f *Fixture) CommitAs(who *Identity, namespace, deviceID string, parent, nonce uint64, files []core.File) (*http.Response, []byte) {
+// CommitAs 以指定设备身份提交快照；父序号由服务端按当前 head 决定。
+func (f *Fixture) CommitAs(who *Identity, namespace, deviceID string, nonce uint64, files []core.File) (*http.Response, []byte) {
 	f.T.Helper()
-	return f.Commit(who, namespace, deviceID, parent, nonce, files, false)
-}
-
-// CommitForce 以 force 方式提交快照。
-func (f *Fixture) CommitForce(who *Identity, namespace, deviceID string, parent, nonce uint64, files []core.File) (*http.Response, []byte) {
-	f.T.Helper()
-	return f.Commit(who, namespace, deviceID, parent, nonce, files, true)
-}
-
-// Commit 提交快照。
-func (f *Fixture) Commit(who *Identity, namespace, deviceID string, parent, nonce uint64, files []core.File, force bool) (*http.Response, []byte) {
-	f.T.Helper()
-	body, err := json.Marshal(core.CommitRequest{Nonce: nonce, Parent: parent, Force: force, Files: files})
+	body, err := json.Marshal(core.CommitRequest{Nonce: nonce, Files: files})
 	if err != nil {
 		f.T.Fatal(err)
 	}

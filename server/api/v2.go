@@ -134,15 +134,6 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.store.Commit(namespace, deviceID, ident.Encoded(), request)
 	if err != nil {
-		var protocol *app.Error
-		if ok := asStoreError(err, &protocol); ok && protocol.Code == "REF_MOVED" {
-			httpx.JSON(w, http.StatusPreconditionFailed, map[string]any{
-				"code":   protocol.Code,
-				"detail": s.messages.Text(language(r), protocol.Key, protocol.Args...),
-				"head":   result.Head,
-			})
-			return
-		}
 		s.fail(w, r, err)
 		return
 	}
@@ -153,14 +144,6 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, status, map[string]any{
 		"seq": result.Seq, "createdAt": result.CreatedAt, "parent": result.Parent,
 	})
-}
-
-func asStoreError(err error, target **app.Error) bool {
-	if protocol, ok := err.(*app.Error); ok {
-		*target = protocol
-		return true
-	}
-	return false
 }
 
 func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
@@ -189,7 +172,7 @@ func (s *Server) putBlob(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, core.Fail(413, "TOO_LARGE", "app.error.blob_too_large"))
 		return
 	}
-	if _, err := s.store.PutBlob(digest, r.Body, s.config.MaxBlob); err != nil {
+	if _, err := s.store.PutBlob(namespace, deviceID, digest, r.Body, s.config.MaxBlob); err != nil {
 		s.fail(w, r, err)
 		return
 	}

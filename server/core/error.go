@@ -6,6 +6,8 @@ type Error struct {
 	Code   string
 	Key    string
 	Args   []any
+	// Data 是随错误返回的结构化字段（例如缺失的 blob 清单），HTTP 层原样并入响应体。
+	Data map[string]any
 }
 
 // Error 用于日志：标识符保持英文。
@@ -14,6 +16,11 @@ func (e *Error) Error() string { return e.Code + ": " + e.Key }
 // Fail 构造协议错误；文案参数按 {0}、{1} 的顺序填入。
 func Fail(status int, code, key string, args ...any) *Error {
 	return &Error{Status: status, Code: code, Key: key, Args: args}
+}
+
+// FailData 构造带结构化字段的协议错误；Data 会并入 JSON 响应体。
+func FailData(status int, code, key string, data map[string]any, args ...any) *Error {
+	return &Error{Status: status, Code: code, Key: key, Args: args, Data: data}
 }
 
 var (
